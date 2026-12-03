@@ -401,6 +401,11 @@ class YFinanceProvider:
             if sub is None or sub.empty or "Close" not in sub.columns:
                 continue
 
+            if not isinstance(sub.index, pd.DatetimeIndex) or sub.index.tz is None:
+                continue
+            now = pd.Timestamp(utcnow())
+            now = now.tz_localize("UTC") if now.tzinfo is None else now
+            sub = sub.loc[sub.index + pd.Timedelta(minutes=1) <= now].sort_index()
             closes = sub["Close"].dropna()
             if closes.empty:
                 continue
@@ -422,7 +427,7 @@ class YFinanceProvider:
             rows.append(
                 {
                     "ticker": ticker,
-                    "as_of": utcnow(),
+                    "as_of": today.index[-1] + pd.Timedelta(minutes=1),
                     "price": float(today.iloc[-1]),
                     "previous_close": previous,
                     "day_high": float(intraday["High"].max())
