@@ -86,6 +86,10 @@ pages = {
         st.Page("pages/7_validacion.py", title="Validación de señales",
                 icon=":material/science:", url_path="validacion"),
     ],
+    "Simulación": [
+        st.Page("pages/16_toshi_demo.py", title="Toshi Demo",
+                icon=":material/science:", url_path="toshi-demo"),
+    ],
     "Mi cartera": [
         st.Page("pages/15_snaptrade.py", title="Conexión SnapTrade",
                 icon=":material/link:", url_path="snaptrade"),

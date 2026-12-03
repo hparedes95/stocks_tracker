@@ -116,3 +116,47 @@ def test_failed_research_attempt_is_recorded(warehouse):
         run_recorded(warehouse, ReplaySpec('2025-01-02','2025-01-07','test', benchmark='MISSING'))
     assert warehouse.execute('SELECT status FROM advisor_replay_runs').fetchone()[0] == 'failed'
     assert warehouse.execute("SELECT estado FROM experiments WHERE signal_id='advisor-full-policy'").fetchone()[0] == 'sin_datos'
+
+
+def test_toshi_local_roundtrip(warehouse, tmp_path):
+    import json
+
+    from stocks_tracker.backtest.toshi import publish, replay
+
+    def advisor(conn, weights, cash, *, decision_date):
+        assert not conn.execute("SELECT COUNT(*) FROM positions").fetchone()[0]
+        rec = Recomendacion('A', Veredicto.COMPRAR, Conviccion.BAJA, importe_eur=500)
+        return [rec, rec], None, None, decision_date, None
+
+    spec = ReplaySpec('2025-01-02', '2025-01-07', 'test', initial_cash=1000,
+                      roundtrip_cost=.02, slippage=0)
+    report = replay(warehouse, spec, advisor=advisor, max_order_eur=100)
+    assert len(report['operations']) == 1
+    assert report['operations'][0]['date'] == '2025-01-03'
+    assert report['operations'][0]['qty'] == 1
+    assert report['summary']['net_return'] == pytest.approx(.019)
+    assert report['toshi_decisions'][1]['reason'] == 'Señal duplicada'
+    assert warehouse.execute('SELECT qty FROM positions').fetchone()[0] == 42
+    path = tmp_path / 'latest.json'
+    publish(report, path)
+    assert json.loads(path.read_text()) == report
+
+    real_advisor = replay(warehouse, spec, max_order_eur=100)
+    assert real_advisor['operations'] == []
+    assert real_advisor['summary']['qualified'] is False
+
+
+def test_toshi_page_reads_published_report(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    from stocks_tracker.backtest.toshi import publish, report_path
+
+    monkeypatch.setenv("STOCKS_TRACKER_ROOT", str(tmp_path))
+    publish(dict(mode="offline-demo-simulation", strategy="test", summary={"status": "ok"},
+                 spec={}, max_order_eur=100, signals=[], toshi_decisions=[], operations=[],
+                 replay_decisions=[], nav=[{"date": "2025-01-02", "nav_eur": 100,
+                                           "benchmark_eur": 100}], limitations=[]), report_path())
+    page = AppTest.from_file("../src/stocks_tracker/app/pages/16_toshi_demo.py").run()
+    assert not page.exception
+    assert page.title[0].value == "Toshi Demo"
+    assert len(page.dataframe) == 4

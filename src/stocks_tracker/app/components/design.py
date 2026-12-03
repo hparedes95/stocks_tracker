@@ -10,6 +10,7 @@ from .theme import palette
 
 # Short orientation on every route, including when its data-dependent body stops.
 PAGE_DESCRIPTIONS = {
+    'Toshi Demo': 'Señales, decisiones y rendimiento del replay sin conexión a eToro.',
     'Asesor de acciones': 'Tus posiciones, sus motivos y los límites de cada análisis.',
     'Predicción y escenarios': 'Escenarios históricos y evaluación de modelos, sin confundirlos con certezas.',
     'Qué se mueve hoy': 'Movimientos, amplitud y contexto del mercado. Distingue el directo del cierre.',

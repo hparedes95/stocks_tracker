@@ -161,13 +161,13 @@ def snapshot(frames, day, ledger):
         raise
 
 
-def run_replay(conn, spec: ReplaySpec, *, policy=None):
+def run_replay(conn, spec: ReplaySpec, *, policy=None, use_personal_preferences=True):
     spec.validate()
     policy = policy or calculate_policy
     frames = read_inputs(conn)
     from ..core.investor_profile import DEFAULTS
     preferences = dict(DEFAULTS)
-    if not frames['investor_preferences'].empty:
+    if use_personal_preferences and not frames['investor_preferences'].empty:
         preferences.update(json.loads(frames['investor_preferences'].iloc[0].preferences))
     preferences['roundtrip_pct'] = spec.roundtrip_cost * 100
     frames['investor_preferences'] = pd.DataFrame([{'singleton': 1, 'preferences': json.dumps(preferences, sort_keys=True)}])
