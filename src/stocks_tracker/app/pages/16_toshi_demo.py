@@ -9,6 +9,18 @@ from stocks_tracker.backtest.toshi import report_path
 page_header("Toshi Demo", section="Simulación")
 st.caption("Simulación histórica local. Separada de Mi cartera. Sin acceso a eToro ni envío de órdenes.")
 try:
+    crypto = json.loads(report_path().with_name("crypto-research.json").read_text(encoding="utf-8"))
+except FileNotFoundError:
+    crypto = None
+except (OSError, ValueError):
+    crypto = None
+    st.warning("No se pudo leer el informe de investigación cripto.")
+if isinstance(crypto, dict) and crypto.get("mode") == "crypto-research-no-orders":
+    st.subheader("BTC y ETH · Investigación")
+    st.caption(f"Cierres diarios UTC hasta {crypto['cutoff']}. Sin señales ejecutables ni órdenes.")
+    st.dataframe(crypto["signals"], hide_index=True)
+
+try:
     result = json.loads(report_path().read_text(encoding="utf-8"))
 except FileNotFoundError:
     st.info("Aún no hay resultados de simulación.")
