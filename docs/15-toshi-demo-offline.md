@@ -37,3 +37,22 @@ Es una proyección del último experimento, no un diario histórico de órdenes.
 5. Validar reinicio, copias, restauración, límites y separación de datos
    antes de instalar unidades permanentes. Para revertir, detener unidades
    nuevas y conservar la base original.
+
+## Almacén nuevo en VPS
+
+Con el histórico anterior perdido, el arranque en el VPS usa la migración
+nativa, carga el universo y prioriza un backfill del grupo MACRO (incluye
+BTC-USD y ETH-USD) antes de la ingesta general. Usa la cadena de proveedores
+y los límites de `config/settings.yaml`, sin introducir datos sintéticos.
+Una base vacía no garantiza cobertura: medir fechas, filas, cuarentena y
+procedencia al terminar. Las series MACRO no constituyen señales cripto.
+
+Unidades systemd de usuario en el VPS (zona Europe/Madrid, persistentes):
+`stocks-tracker-update.timer` a las 22:40, con el flujo nativo
+`scripts/daily_update.sh`, y `stocks-tracker-backup.timer` a las 06:15.
+El backup ejecuta `scripts/vps_backup.py`: toma el bloqueo de Tracker y
+un bloqueo compartido de DuckDB, rechaza WAL y almacenes vacíos, verifica
+una restauración aislada antes de publicar y guarda 14 copias rotativas.
+Son copias locales en el VPS, no un respaldo contra pérdida del VPS.
+Ninguna de estas unidades envía órdenes ni requiere Codex. Las unidades
+se pueden detener con `systemctl --user disable --now` sin borrar datos.
