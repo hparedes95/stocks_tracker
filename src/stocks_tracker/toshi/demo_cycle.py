@@ -128,9 +128,11 @@ class DemoCycle:
         self.provider = provider if provider is not None else YFinanceProvider()
         self.ids = set(policy.instruments.values())
 
-    def preflight_problem(self) -> str | None:
+    def preflight_problem(self, *, require_write: bool = False) -> str | None:
         """Comprueba conexiones Demo con consultas de lectura."""
-        gateway_problem = self.gateway.readiness_problem(self.binding, self.ids, self.policy.order_usd)
+        gateway_problem = self.gateway.readiness_problem(
+            self.binding, self.ids, self.policy.order_usd, require_write=require_write,
+        )
         if gateway_problem is not None:
             return gateway_problem
         if self.broker.portfolio() is None:

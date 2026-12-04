@@ -65,7 +65,7 @@ def main() -> int:
                 if cycle.policy.stopped:
                     print("Toshi Demo: STOP activo.", file=sys.stderr)
                     return 1
-                if _report_check(cycle.preflight_problem(), "conexiones de lectura verificadas") != 0:
+                if _report_check(cycle.preflight_problem(require_write=True), "conexiones Demo verificadas") != 0:
                     return 1
                 set_state("RUNNING", policy=cycle.policy)
                 return 0

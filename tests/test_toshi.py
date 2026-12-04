@@ -292,7 +292,7 @@ def test_demo_automatic_cycle_with_reconciliation(warehouse, tmp_path, monkeypat
 
     def get(url, *, params=None, **_):
         if url.startswith("https://gateway.example"):
-            data = {"account": "demo", "binding": "fixture-pair", "max_usd": 10,
+            data = {"account": "demo", "binding": "fixture-pair", "max_usd": 10, "write_enabled": True,
                     "instruments": {"101": "real", "202": "real"}}
         elif url.endswith("/demo/pnl"):
             positions = []
@@ -420,18 +420,22 @@ def test_local_gateway_bypasses_proxy_and_rejects_nonlocal_cleartext(monkeypatch
     with pytest.raises(ValueError):
         demo_dispatch.OpenClawDemo("http://gateway.example:18789", "fixture")
 
+    snapshot = {"account": "demo", "binding": "fixture-pair", "max_usd": 10, "write_enabled": True,
+                "instruments": {"101": "real"}}
+
     def get(session, url, **options):
         assert not session.trust_env
         assert url == "http://127.0.0.1:18789/toshi/demo/orders"
         assert not options["allow_redirects"]
-        data = {"account": "demo", "binding": "fixture-pair", "max_usd": 10,
-                "instruments": {"101": "real"}}
-        return SimpleNamespace(status_code=200, json=lambda: data)
+        return SimpleNamespace(status_code=200, json=lambda: snapshot)
 
     monkeypatch.setattr(requests.Session, "get", get)
     assert gateway.ready("fixture-pair", {101}, 10)
     assert not gateway.ready("another-pair", {101}, 10)
     assert not gateway.ready("fixture-pair", {101}, 11)
+    snapshot["write_enabled"] = False
+    assert gateway.readiness_problem("fixture-pair", {101}, 10) is None
+    assert not gateway.ready("fixture-pair", {101}, 10)
 
 
 @pytest.mark.parametrize("configured", [False, True])
@@ -488,3 +492,24 @@ def test_demo_gateway_check_works_without_policy_or_broker_access(monkeypatch, c
     log = capsys.readouterr().err
     assert "OpenClaw devolvió HTTP 404" in log
     assert "private-error-body" not in log
+
+
+def test_demo_enable_rejects_a_read_only_gateway(warehouse, tmp_path, monkeypatch, capsys):
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202},
+        order_usd=10, cost_reserve_usd=1, daily_budget_usd=11, total_budget_usd=22,
+        stop_file=tmp_path / "STOP",
+    )
+    gateway = demo_dispatch.OpenClawDemo("https://gateway.example", "fixture")
+    preflight = {"account": "demo", "binding": "fixture-pair", "max_usd": 10, "write_enabled": False,
+                 "instruments": {"101": "real", "202": "real"}}
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs:
+                        SimpleNamespace(status_code=200, json=lambda: preflight))
+    runner = demo_cycle.DemoCycle(policy, gateway, None, binding="fixture-pair")
+    monkeypatch.setattr(run_demo, "configured_cycle", lambda: runner)
+    monkeypatch.setattr(sys, "argv", ["run_demo", "--enable"])
+    assert run_demo.main() == 1
+    assert "modo de solo lectura" in capsys.readouterr().err
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT state FROM bot_state WHERE mode = ?",
+                            [demo_dispatch.MODE]).fetchone() is None
