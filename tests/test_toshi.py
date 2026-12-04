@@ -436,6 +436,9 @@ def test_local_gateway_bypasses_proxy_and_rejects_nonlocal_cleartext(monkeypatch
     snapshot["write_enabled"] = False
     assert gateway.readiness_problem("fixture-pair", {101}, 10) is None
     assert not gateway.ready("fixture-pair", {101}, 10)
+    snapshot["max_usd"] = None
+    assert gateway.readiness_problem() is None
+    assert "tope Demo" in gateway.readiness_problem("fixture-pair", {101}, 10)
 
 
 @pytest.mark.parametrize("configured", [False, True])

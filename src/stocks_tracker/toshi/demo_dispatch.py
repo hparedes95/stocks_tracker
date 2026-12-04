@@ -105,8 +105,9 @@ class OpenClawDemo:
             if binding is not None and data["binding"] != binding:
                 return "las credenciales de Stocks Tracker y OpenClaw no coinciden"
             maximum = data["max_usd"]
-            if type(maximum) not in (int, float) or not math.isfinite(maximum) or maximum <= 0:
-                return "OpenClaw no informó un tope Demo válido"
+            if maximum is not None or usd is not None or write_enabled:
+                if type(maximum) not in (int, float) or not math.isfinite(maximum) or maximum <= 0:
+                    return "OpenClaw no informó un tope Demo válido"
             if usd is not None and maximum < usd:
                 return "el nominal de la política supera el tope de OpenClaw"
             instruments = data["instruments"]

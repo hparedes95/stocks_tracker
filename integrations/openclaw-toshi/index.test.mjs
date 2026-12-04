@@ -65,14 +65,18 @@ test("authenticated readiness advertises limits and a credential binding without
   assert.equal((await invoke(transport, null, environment, "Bearer wrong", "GET")).status, 401);
 });
 
-test("the read-only gateway responds to GET and rejects POST before contacting eToro", async () => {
-  const { TOSHI_DEMO_GATEWAY_WRITE_ENABLED, ...readOnly } = environment;
+test("the read-only gateway responds without a cap and rejects POST before contacting eToro", async () => {
+  const { TOSHI_DEMO_GATEWAY_WRITE_ENABLED, TOSHI_DEMO_MAX_USD, ...readOnly } = environment;
   const transport = () => { throw new Error("unexpected network operation"); };
   const reply = await invoke(transport, null, readOnly, "Bearer test-secret", "GET");
   assert.equal(reply.status, 200);
   assert.equal(reply.body.write_enabled, false);
+  assert.equal(reply.body.max_usd, null);
   assert.deepEqual(await invoke(transport, purchase(), readOnly), {
     status: 403, body: { error: "write_disabled" },
+  });
+  assert.deepEqual(await invoke(transport, purchase(), { ...readOnly, TOSHI_DEMO_GATEWAY_WRITE_ENABLED }), {
+    status: 503, body: { error: "policy_unavailable" },
   });
 });
 

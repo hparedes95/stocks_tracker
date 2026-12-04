@@ -36,7 +36,7 @@ async function readOrder(req) {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-function brokerRequest(order, env) {
+function brokerRequest(order, env, maxUsd) {
   if (
     !order || order.account !== "demo" || typeof order.reference_id !== "string"
     || !uuid.test(order.reference_id)
@@ -52,9 +52,8 @@ function brokerRequest(order, env) {
   if (!["real", "cfd"].includes(settlement)) return null;
 
   if (order.action === "BUY") {
-    const max = Number(env.TOSHI_DEMO_MAX_USD);
     if (!permittedFields(order, ["usd", "stop_loss", "take_profit"])
-        || !positive(max) || !positive(order.usd) || order.usd > max
+        || !positive(order.usd) || order.usd > maxUsd
         || !positive(order.stop_loss) || !positive(order.take_profit)
         || order.stop_loss >= order.take_profit) return null;
     return {
@@ -95,17 +94,19 @@ export function demoHandler(env = process.env, http = fetch) {
       return send(res, 401, { error: "unauthorized" });
     }
     const writeEnabled = env.TOSHI_DEMO_GATEWAY_WRITE_ENABLED === "1";
+    const maxUsd = Number(env.TOSHI_DEMO_MAX_USD);
+    if (writeEnabled && !positive(maxUsd)) return send(res, 503, { error: "policy_unavailable" });
     if (req.method === "GET") {
       try {
         const instruments = JSON.parse(env.TOSHI_DEMO_INSTRUMENTS ?? "{}");
-        const maxUsd = Number(env.TOSHI_DEMO_MAX_USD);
         const binding = createHmac("sha256", env.TOSHI_DEMO_GATEWAY_SECRET)
           .update(env.TOSHI_ETORO_APP_KEY + "\0" + env.TOSHI_ETORO_USER_KEY).digest("hex");
-        if (!positive(maxUsd) || !Object.keys(instruments).length) {
+        if (!Object.keys(instruments).length) {
           return send(res, 503, { error: "policy_unavailable" });
         }
         return send(res, 200, {
-          account: "demo", binding, instruments, max_usd: maxUsd, write_enabled: writeEnabled,
+          account: "demo", binding, instruments, max_usd: positive(maxUsd) ? maxUsd : null,
+          write_enabled: writeEnabled,
         });
       } catch {
         return send(res, 503, { error: "policy_unavailable" });
@@ -115,7 +116,7 @@ export function demoHandler(env = process.env, http = fetch) {
     let order, request;
     try {
       order = await readOrder(req);
-      request = brokerRequest(order, env);
+      request = brokerRequest(order, env, maxUsd);
     } catch {
       return send(res, 400, { error: "invalid_request" });
     }
