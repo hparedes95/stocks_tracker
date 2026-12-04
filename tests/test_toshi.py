@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -14,7 +15,14 @@ from streamlit.testing.v1 import AppTest
 from stocks_tracker.core import db
 from stocks_tracker.core.config import project_root
 from stocks_tracker.providers import yfinance_provider as yahoo
-from stocks_tracker.toshi import demo_cycle, demo_dispatch, demo_lookup, demo_market, engine
+from stocks_tracker.toshi import (
+    demo_cycle,
+    demo_dispatch,
+    demo_lookup,
+    demo_market,
+    engine,
+    run_demo,
+)
 
 NOW = datetime(2026, 12, 4, 12)
 BTC = "BTC-USD"
@@ -424,3 +432,59 @@ def test_local_gateway_bypasses_proxy_and_rejects_nonlocal_cleartext(monkeypatch
     assert gateway.ready("fixture-pair", {101}, 10)
     assert not gateway.ready("another-pair", {101}, 10)
     assert not gateway.ready("fixture-pair", {101}, 11)
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_demo_preflight_reports_safe_configuration_locations(tmp_path, monkeypatch, capsys, configured):
+    variables = ("TOSHI_DEMO_POLICY", "TOSHI_DEMO_GATEWAY_SECRET", "TOSHI_ETORO_APP_KEY", "TOSHI_ETORO_USER_KEY")
+    for name in variables:
+        monkeypatch.delenv(name, raising=False)
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("la prevalidación de configuración abrió el almacén o consultó la red")
+
+    monkeypatch.setattr(run_demo.db, "connect", unexpected)
+    monkeypatch.setattr(requests, "get", unexpected)
+    monkeypatch.setattr(sys, "argv", ["run_demo", "--check"])
+    if configured:
+        policy = tmp_path / "policy.json"
+        policy.write_text(json.dumps({
+            "account_id": 1234, "customer_id": 44, "instruments": {BTC: 101, "ETH-USD": 202},
+            "order_usd": 10, "stop_file": str(tmp_path / "STOP"),
+            "private-unexpected-field": "private-fixture-value",
+        }), encoding="utf-8")
+        monkeypatch.setenv(variables[0], str(policy))
+        for name in variables[1:]:
+            monkeypatch.setenv(name, "private-fixture-value")
+
+    assert run_demo.main() == 1
+    log = capsys.readouterr().err
+    expected = ("cost_reserve_usd", "daily_budget_usd", "total_budget_usd") if configured else variables
+    assert all(name in log for name in expected)
+    assert "private-fixture-value" not in log
+    assert "private-unexpected-field" not in log
+
+
+def test_demo_gateway_check_works_without_policy_or_broker_access(monkeypatch, capsys):
+    monkeypatch.delenv("TOSHI_DEMO_POLICY", raising=False)
+    monkeypatch.delenv("TOSHI_ETORO_APP_KEY", raising=False)
+    monkeypatch.delenv("TOSHI_ETORO_USER_KEY", raising=False)
+    monkeypatch.setenv("TOSHI_DEMO_GATEWAY_URL", "https://gateway.example")
+    monkeypatch.setenv("TOSHI_DEMO_GATEWAY_SECRET", "fixture")
+    monkeypatch.setattr(sys, "argv", ["run_demo", "--check-gateway"])
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("--check-gateway must not write or access DuckDB")
+
+    monkeypatch.setattr(run_demo.db, "connect", unexpected)
+    monkeypatch.setattr(requests, "post", unexpected)
+
+    def get(url, **_):
+        assert url == "https://gateway.example/toshi/demo/orders"
+        return SimpleNamespace(status_code=404, content=b"private-error-body")
+
+    monkeypatch.setattr(requests, "get", get)
+    assert run_demo.main() == 1
+    log = capsys.readouterr().err
+    assert "OpenClaw devolvió HTTP 404" in log
+    assert "private-error-body" not in log

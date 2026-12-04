@@ -50,6 +50,8 @@ Ejemplo de estructura. Sustituir los IDs de ejemplo por los IDs comprobados y ap
 
 Usar en `stop_file` la ruta absoluta del marcador operativo existente. La activación y los nuevos envíos se bloquean mientras exista. El módulo nunca quita el marcador. Los presupuestos limitan el nominal bruto acumulado más una reserva de costes. Los cierres y beneficios no reponen ese presupuesto. Los valores anteriores son ilustrativos.
 
+Si el asistente de OpenClaw se detiene por la verificación del propietario de inferencia, comprobar primero si el cambio llegó a instalarse. Revisar la instalación del complemento local en la versión instalada de OpenClaw y el estado del Gateway. El complemento declara que debe cargar al iniciar el Gateway, con un manifiesto que carece de proveedores de inferencia. Mantener intactas las comprobaciones de confianza y la configuración del proveedor existente. [Activación desde el manifiesto](https://docs.openclaw.ai/plugins/manifest/capabilities)
+
 ## Comprobar y habilitar
 
 Los ejemplos usan `$HOME/stocks_tracker`. Adaptar `WorkingDirectory` y `ExecStart` de la unidad a la instalación actual antes de copiarla. Mantener el mismo usuario de servicio que abre DuckDB.
@@ -62,6 +64,8 @@ systemd-run --user --wait --collect --pipe \
 ```
 
 `--check` comprueba la ruta autenticada de OpenClaw, el tope, los instrumentos y las lecturas eToro con cotizaciones recientes. Realiza únicamente solicitudes GET. La comprobación no acredita una ejecución de órdenes.
+
+Para comprobar solo la ruta del complemento antes de completar la política, usar `--check-gateway` en el mismo comando. Para esa prueba Stocks Tracker necesita el secreto dedicado del Gateway y su URL si difiere del valor local por defecto. El Gateway debe tener sus propias credenciales y límites configurados. Ambas comprobaciones omiten los valores privados del diagnóstico y no abren DuckDB.
 
 Tras revisar la configuración y autorizar la primera ejecución Demo, repetir el comando anterior con `--enable`. Copiar las unidades de `deploy/systemd/` a las unidades de usuario, recargar y habilitar el temporizador:
 
