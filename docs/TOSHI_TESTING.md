@@ -12,7 +12,7 @@ uv run --no-sync pytest -q --cov=src/stocks_tracker --cov-branch --cov-report=te
 
 ## Registro del primer incremento
 
-- Ruff y las pruebas específicas de Toshi y de diseño pasaron. Chromium abrió `/toshi`, mostró la simulación desactivada y mantuvo accesible el control de activación en ancho móvil.
+- Ruff pasó. La suite general en Cloud terminó con 2.033 pruebas aprobadas y 2 omitidas. Chromium abrió `/toshi`, mostró la simulación desactivada y mantuvo accesible el control de activación en ancho móvil.
 - Una ejecución del comando con cotizaciones públicas y un DuckDB de desarrollo nuevo registró HOLD para BTC y ETH, con cero órdenes. Tardó 2,58 s, con 217 MiB de RSS máxima y un almacén completo de 6,3 MiB. Es una medición puntual en Cloud, sin ETL ni dashboard concurrentes.
 
 ## Pendiente en Demo
