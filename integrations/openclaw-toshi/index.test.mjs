@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { Readable } from "node:stream";
 import test from "node:test";
 
@@ -39,6 +40,9 @@ async function invoke(transport, order, env = environment, authorization = "Bear
 }
 
 test("registers only an exact plugin route", () => {
+  const manifest = JSON.parse(readFileSync(new URL("./openclaw.plugin.json", import.meta.url), "utf8"));
+  assert.equal(manifest.id, plugin.id);
+  assert.equal(manifest.activation.onStartup, true);
   plugin.register({
     registerHttpRoute(route) {
       assert.equal(route.path, "/toshi/demo/orders");

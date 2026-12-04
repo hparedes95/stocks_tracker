@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from datetime import UTC, datetime
 from typing import Annotated, Literal
@@ -83,17 +84,36 @@ class OpenClawDemo:
         return getattr(requests, method)(self._url, **options)
 
     def ready(self, binding: str, instrument_ids: set[int], usd: float) -> bool:
+        return self.readiness_problem(binding, instrument_ids, usd) is None
+
+    def readiness_problem(
+        self, binding: str | None = None, instrument_ids: set[int] | None = None,
+        usd: float | None = None,
+    ) -> str | None:
         try:
             response = self._request("get")
             if response.status_code != 200:
-                return False
+                return f"la ruta Demo de OpenClaw devolvió HTTP {response.status_code}"
             data = response.json()
-            return (data["account"] == "demo" and data["binding"] == binding
-                    and data["max_usd"] >= usd
-                    and all(data["instruments"].get(str(instrument)) in ("real", "cfd")
-                            for instrument in instrument_ids))
-        except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
-            return False
+            if data["account"] != "demo":
+                return "OpenClaw no informó cuenta Demo"
+            if binding is not None and data["binding"] != binding:
+                return "las credenciales de Stocks Tracker y OpenClaw no coinciden"
+            maximum = data["max_usd"]
+            if type(maximum) not in (int, float) or not math.isfinite(maximum) or maximum <= 0:
+                return "OpenClaw no informó un tope Demo válido"
+            if usd is not None and maximum < usd:
+                return "el nominal de la política supera el tope de OpenClaw"
+            instruments = data["instruments"]
+            if (not isinstance(instruments, dict) or not instruments
+                    or any(instruments.get(str(instrument)) not in ("real", "cfd")
+                           for instrument in (instrument_ids or ()))):
+                return "faltan instrumentos autorizados en OpenClaw"
+        except requests.RequestException:
+            return "no se pudo conectar al Gateway de OpenClaw"
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return "la respuesta de OpenClaw no cumple el contrato del complemento"
+        return None
 
     def submit(
         self, order: Buy | Close, reference: UUID, *, expires_at: datetime

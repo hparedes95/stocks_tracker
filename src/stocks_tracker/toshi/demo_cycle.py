@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from ..core import db
 from ..core.ids import ulid
@@ -35,6 +35,10 @@ from .storage import transaction
 MAX_SPREAD = 0.02
 MAX_PRICE_DIVERGENCE = 0.02
 ORDER_LIFETIME = timedelta(seconds=30)
+
+
+class ConfigurationError(ValueError):
+    """Error de configuración apto para informar sin revelar su contenido."""
 
 
 class Policy(BaseModel):
@@ -124,15 +128,18 @@ class DemoCycle:
         self.provider = provider if provider is not None else YFinanceProvider()
         self.ids = set(policy.instruments.values())
 
-    def check(self) -> bool:
+    def preflight_problem(self) -> str | None:
         """Comprueba conexiones Demo con consultas de lectura."""
-        if not self.gateway.ready(self.binding, self.ids, self.policy.order_usd):
-            return False
-        portfolio = self.broker.portfolio()
+        gateway_problem = self.gateway.readiness_problem(self.binding, self.ids, self.policy.order_usd)
+        if gateway_problem is not None:
+            return gateway_problem
+        if self.broker.portfolio() is None:
+            return "eToro Demo no devolvió una cartera verificable"
         quotes = self.broker.quotes(self.ids)
         now = utcnow()
-        return (portfolio is not None and set(quotes) == self.ids
-                and all(q.current(now) for q in quotes.values()))
+        if set(quotes) != self.ids or not all(q.current(now) for q in quotes.values()):
+            return "eToro no devolvió cotizaciones recientes para todos los instrumentos"
+        return None
 
     def run(self) -> str:
         with db.connect(read_only=True) as conn:
@@ -266,12 +273,40 @@ class DemoCycle:
                 and total + self.policy.reserve <= self.policy.total_budget_usd)
 
 
+def _require_variables(*names: str) -> None:
+    missing = [name for name in names if not os.environ.get(name, "").strip()]
+    if missing:
+        raise ConfigurationError("faltan variables del servicio (" + ", ".join(missing) + ")")
+
+
+def configured_gateway() -> OpenClawDemo:
+    _require_variables("TOSHI_DEMO_GATEWAY_SECRET")
+    try:
+        return OpenClawDemo(os.environ.get("TOSHI_DEMO_GATEWAY_URL", "http://127.0.0.1:18789"),
+                            os.environ["TOSHI_DEMO_GATEWAY_SECRET"])
+    except ValueError:
+        raise ConfigurationError("TOSHI_DEMO_GATEWAY_URL no es una URL base válida") from None
+
+
 def configured_cycle() -> DemoCycle:
     env = os.environ
-    policy = Policy.model_validate_json(Path(env["TOSHI_DEMO_POLICY"]).read_text(encoding="utf-8"))
+    _require_variables("TOSHI_DEMO_POLICY", "TOSHI_DEMO_GATEWAY_SECRET",
+                       "TOSHI_ETORO_APP_KEY", "TOSHI_ETORO_USER_KEY")
+    try:
+        config = Path(env["TOSHI_DEMO_POLICY"]).read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise ConfigurationError("no se pudo leer el archivo de TOSHI_DEMO_POLICY") from None
+    try:
+        policy = Policy.model_validate_json(config)
+    except ValidationError as exc:
+        errors = exc.errors(include_input=False, include_url=False, include_context=False)
+        fields = sorted({error["loc"][0] for error in errors
+                         if error["loc"] and error["loc"][0] in Policy.model_fields})
+        details = "(" + ", ".join(fields) + ")" if fields else "(estructura o límites)"
+        raise ConfigurationError(f"la política Demo contiene campos ausentes o inválidos {details}") from None
     bearer = env["TOSHI_DEMO_GATEWAY_SECRET"]
     app, user = env["TOSHI_ETORO_APP_KEY"], env["TOSHI_ETORO_USER_KEY"]
     binding = hmac.new(bearer.encode(), (app + "\0" + user).encode(), hashlib.sha256).hexdigest()
-    gateway = OpenClawDemo(env.get("TOSHI_DEMO_GATEWAY_URL", "http://127.0.0.1:18789"), bearer)
+    gateway = configured_gateway()
     market = EtoroDemoMarket(app, user, account_id=policy.account_id, customer_id=policy.customer_id)
     return DemoCycle(policy, gateway, market, binding=binding)
