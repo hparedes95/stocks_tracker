@@ -16,6 +16,7 @@ function permittedFields(order, actionFields) {
 function send(res, status, data) {
   res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
   res.end(JSON.stringify(data));
+  return true;
 }
 
 function matchingSecret(header, secret) {

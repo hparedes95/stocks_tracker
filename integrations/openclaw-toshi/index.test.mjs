@@ -30,10 +30,11 @@ async function invoke(transport, order, env = environment, authorization = "Bear
     headers: { authorization },
   });
   const reply = {};
-  await demoHandler(env, transport)(request, {
+  const handled = await demoHandler(env, transport)(request, {
     writeHead(status) { reply.status = status; },
     end(payload) { reply.body = JSON.parse(payload); },
   });
+  assert.equal(handled, true);
   return reply;
 }
 
