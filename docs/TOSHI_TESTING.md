@@ -1,0 +1,44 @@
+# Pruebas de Toshi
+
+Para reproducir la validación local desde la raíz:
+
+```bash
+uv sync --locked --extra dev --extra data
+uv run --no-sync ruff check .
+uv run --no-sync pytest -q --cov=src/stocks_tracker --cov-branch --cov-report=term
+node --test integrations/openclaw-toshi/index.test.mjs
+```
+
+`tests/test_toshi.py` cubre apertura y cierre simulados, reapertura de DuckDB entre ciclos, idempotencia con velas repetidas, comisiones, caducidad, bloqueo por datos atrasados o futuros y parada desde Streamlit. Las pruebas inyectan cotizaciones en una base temporal, separada del almacén habitual.
+
+## Registro del primer incremento
+
+- Ruff pasó. La suite general en Cloud terminó con 2.033 pruebas aprobadas y 2 omitidas. Chromium abrió `/toshi`, mostró la simulación desactivada y mantuvo accesible el control de activación en ancho móvil.
+- Una ejecución del comando con cotizaciones públicas y un DuckDB de desarrollo nuevo registró HOLD para BTC y ETH, con cero órdenes. Tardó 2,58 s, con 217 MiB de RSS máxima y un almacén completo de 6,3 MiB. Es una medición puntual en Cloud, sin ETL ni dashboard concurrentes.
+
+Las pruebas del despacho comprueban que DuckDB guarda el reclamo antes de llamar al Gateway, que una desconexión o referencia distinta mantiene el envío pendiente y que un acuse nunca crea un fill. Las cinco pruebas del complemento Node simulan el bróker y prueban apertura, cierre, límites, autenticación y ausencia de reintentos. Las pruebas del lector verifican la vinculación de la ejecución y conservan el estado cuando falta evidencia o la ejecución es parcial.
+
+La prueba de conciliación verifica un BUY y un CLOSE con respuestas de prueba del bróker. Un fill completo actualiza la orden y crea exactamente una fila en `fills`, incluso tras repetir la conciliación. Una ejecución parcial permanece pendiente.
+
+La prueba del ciclo automático cubre la pérdida del acuse de compra, la recuperación por referencia, el cierre de la posición propia y la conciliación durante una parada. Los casos de efectivo insuficiente, presupuesto agotado, cotización atrasada, una posición ajena y el marcador STOP verifican que el ciclo se abstiene de enviar.
+
+La prueba del panel activa la simulación desde Streamlit, ejecuta dos ciclos con velas sintéticas separadas por cinco minutos y comprueba el historial de decisiones en DuckDB. Después pulsa la parada de emergencia y verifica que la orden simulada pendiente pasa a cancelada y que los ciclos posteriores permanecen bloqueados.
+
+## Validación manual en simulación
+
+El operador informó el 4 de diciembre de 2026 que activó la simulación en `/toshi`, rama `feature/toshi-integration`, revisión `685fd42`, con un almacén local aislado. El panel mostró dos ciclos nuevos y las decisiones persistidas fueron:
+
+| Ciclo (UTC) | BTC | ETH |
+| --- | --- | --- |
+| 18:51:09 | HOLD (`no_signal`) | HOLD (`no_signal`) |
+| 18:56:08 | HOLD (`no_signal`) | HOLD (`no_signal`) |
+
+Tras accionar la parada de emergencia, el siguiente intento mantuvo `HALTED`, el contador quedó en dos y el motor no guardó decisiones adicionales. La cancelación quedó sin verificar en esta sesión porque no había órdenes simuladas pendientes. La prueba automatizada anterior cubre ese caso con velas sintéticas. La sesión manual no contactó con eToro ni modificó el VPS o el `STOP` anterior.
+
+## Pendiente en Demo
+
+- El operador confirma que su OpenClaw ya envía órdenes a eToro Demo. Falta verificar que Stocks Tracker pueda usar ese ejecutor, con la identidad y los permisos de la cuenta Demo previstos.
+- Esperar una señal válida. Verificar apertura y cierre mediante evidencia de eToro ligada a la referencia de la orden.
+- Simular caída después de grabar el despacho y pérdida del acuse. Verificar que la conciliación recupera la ejecución o bloquea sin retransmitir.
+- Accionar la parada con órdenes en cola y con confirmaciones pendientes. Verificar que se impiden envíos y sigue disponible la conciliación.
+- Medir recursos durante un periodo continuo que incluya el ETL, el dashboard y reinicios. Recoger latencia, memoria máxima, CPU, crecimiento de la base y volumen de logs.

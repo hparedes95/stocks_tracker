@@ -17,7 +17,7 @@ def observe(quotes, now):
         stamp, price = None, None
         if len(selected) == 1:
             row = selected.iloc[0]
-            bar = pd.Timestamp(row.as_of)
+            bar = pd.Timestamp(row.get("bar_closed_at"))
             if pd.notna(bar) and bar.tzinfo is not None and row.source == "yfinance":
                 age = (now - bar).total_seconds()
                 if 0 <= age <= 300 and math.isfinite(row.price) and row.price > 0:
@@ -31,7 +31,7 @@ def observe(quotes, now):
 def main():
     empty = pd.DataFrame(columns=["ticker"])
     try:
-        quotes = YFinanceProvider().fetch_quotes(TICKERS)
+        quotes = YFinanceProvider().fetch_quotes(TICKERS, closed_only=True)
     except Exception:
         publish(observe(empty, datetime.now(timezone.utc)), report_path().with_name("crypto-intraday.json"))
         raise

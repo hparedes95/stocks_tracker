@@ -6,7 +6,7 @@ import streamlit as st
 from stocks_tracker.app.components.design import page_header
 from stocks_tracker.backtest.toshi import report_path
 
-page_header("Toshi Demo", section="Simulación")
+page_header("Investigación BTC/ETH y replay", section="Investigación")
 st.caption("Simulación histórica local. Separada de Mi cartera. Sin acceso a eToro ni envío de órdenes.")
 try:
     crypto = json.loads(report_path().with_name("crypto-research.json").read_text(encoding="utf-8"))

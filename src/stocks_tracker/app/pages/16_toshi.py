@@ -1,0 +1,111 @@
+"""Panel de Toshi."""
+
+import streamlit as st
+from duckdb import TransactionException
+
+from stocks_tracker.app.components.design import page_header
+from stocks_tracker.app.runtime_reads import prepare_schema
+from stocks_tracker.core.db import AlmacenOcupado, connect
+from stocks_tracker.toshi import demo_cycle, demo_dispatch
+from stocks_tracker.toshi.engine import (
+    FEE_RATE,
+    INITIAL_CASH,
+    MODE,
+    NOTIONAL,
+    STOP_LOSS,
+    TAKE_PROFIT,
+    cash_balance,
+    get_state,
+    set_state,
+)
+
+page_header("Toshi", section="Análisis y decisiones")
+
+try:
+    prepare_schema()
+    with connect(read_only=True) as db:
+        state = get_state(db)
+        cash = cash_balance(db)
+        positions = db.execute("""
+            SELECT p.ticker AS Activo, p.qty AS Unidades, p.avg_entry_price AS Entrada,
+                   b.price AS "Último precio", b.closed_at AS "Vela UTC"
+            FROM bot_positions p LEFT JOIN toshi_last_bar b USING (ticker)
+            WHERE p.mode = ?
+        """, [MODE]).df()
+        orders = db.execute("""
+            SELECT updated_at AS "Actualizado (UTC)", ticker AS Activo, side AS Lado,
+                   status AS Estado, filled_qty AS Unidades, filled_avg_price AS Precio
+            FROM orders WHERE mode = ? ORDER BY updated_at DESC LIMIT 50
+        """, [MODE]).df()
+        decisions = db.execute("""
+            SELECT logged_at AS "Evaluado (UTC)", ticker AS Activo, decision AS "Decisión",
+                   reason_code AS Motivo
+            FROM decision_log WHERE mode = ? ORDER BY logged_at DESC, ticker LIMIT 50
+        """, [MODE]).df()
+        cycle_count, last_cycle = db.execute("""
+            SELECT count(DISTINCT run_id), max(logged_at)
+            FROM decision_log WHERE mode = ?
+        """, [MODE]).fetchone()
+        demo_state = db.execute("SELECT state FROM bot_state WHERE mode = ?", [demo_dispatch.MODE]).fetchone()
+        demo_pending, demo_fills = db.execute("""
+            SELECT COUNT(*) FILTER (WHERE status IN ('queued', 'claimed', 'acknowledged')),
+                   COUNT(*) FILTER (WHERE status = 'filled')
+            FROM orders WHERE mode = ?
+        """, [demo_dispatch.MODE]).fetchone()
+except AlmacenOcupado:
+    st.warning("Otra tarea está usando la base de datos. Recarga la página para volver a intentar.")
+    st.stop()
+
+st.info("Simulación local")
+labels = {"RUNNING": "Habilitado", "DISABLED": "Desactivado", "HALTED": "Parada de emergencia"}
+status, balance, performance = st.columns(3)
+status.metric("Estado", labels[state])
+balance.metric("Efectivo simulado", f"{cash:,.2f} USD")
+equity = cash + (positions["Unidades"] * positions["Último precio"]).sum()
+performance.metric("Rentabilidad simulada", f"{equity / INITIAL_CASH - 1:+.2%}")
+if last_cycle is None:
+    st.caption("Aún no hay ciclos registrados. El programador ejecuta los ciclos con la simulación habilitada.")
+else:
+    st.caption(f"Ciclos registrados · {cycle_count} · Último ciclo {last_cycle:%Y-%m-%d %H:%M:%S} UTC")
+st.caption("Valoración al último precio observado, con comisiones simuladas ya contabilizadas.")
+st.caption("La parada cancela órdenes simuladas pendientes y conserva las posiciones abiertas.")
+
+c1, c2 = st.columns(2)
+action = None
+if state != "RUNNING":
+    if c1.button("Rearmar simulación" if state == "HALTED" else "Activar simulación"):
+        action = "RUNNING"
+elif c1.button("Desactivar simulación"):
+    action = "DISABLED"
+if c2.button("Parada de emergencia", type="primary", disabled=state == "HALTED"):
+    action = "HALTED"
+if action is not None:
+    try:
+        set_state(action)
+    except (AlmacenOcupado, TransactionException):
+        st.warning("No se aplicó el cambio debido a otra escritura. Vuelve a pulsar el botón.")
+    else:
+        st.rerun()
+
+st.caption(
+    f"Impulso BTC/ETH en largo · Una posición de hasta {NOTIONAL:g} USD · "
+    f"Stop {STOP_LOSS:.0%} · Objetivo {TAKE_PROFIT:.0%} · Comisión simulada {FEE_RATE:.1%} por lado"
+)
+open_tab, orders_tab, decisions_tab = st.tabs(["Posiciones abiertas", "Órdenes", "Decisiones"])
+with open_tab:
+    st.dataframe(positions, hide_index=True)
+with orders_tab:
+    st.dataframe(orders, hide_index=True)
+with decisions_tab:
+    st.dataframe(decisions, hide_index=True)
+
+with st.expander("eToro Demo"):
+    demo_label = labels[demo_state[0]] if demo_state else "Desactivado"
+    st.caption(f"Estado {demo_label} · Órdenes pendientes {demo_pending} · Ejecuciones confirmadas {demo_fills}")
+    if st.button("Parada de emergencia Demo", disabled=demo_state is None or demo_state[0] == "HALTED"):
+        try:
+            demo_cycle.set_state("HALTED")
+        except (AlmacenOcupado, TransactionException):
+            st.warning("No se aplicó la parada Demo debido a otra escritura. Vuelve a pulsar el botón.")
+        else:
+            st.rerun()

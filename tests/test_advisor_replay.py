@@ -158,5 +158,5 @@ def test_toshi_page_reads_published_report(tmp_path, monkeypatch):
                                            "benchmark_eur": 100}], limitations=[]), report_path())
     page = AppTest.from_file("../src/stocks_tracker/app/pages/16_toshi_demo.py").run()
     assert not page.exception
-    assert page.title[0].value == "Toshi Demo"
+    assert page.title[0].value == "Investigación BTC/ETH y replay"
     assert len(page.dataframe) == 4
