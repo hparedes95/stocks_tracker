@@ -26,16 +26,26 @@ def main():
                 raise RuntimeError("Almacén no inicializado")
             # DuckDB's shared file lock rules out even a non-cooperating writer.
             with duckdb.connect(str(source), read_only=True) as db:
-                if Path(str(source) + ".wal").exists():
-                    raise RuntimeError("WAL presente: se difiere la copia")
                 if not db.execute("SELECT EXISTS (SELECT 1 FROM prices_daily)").fetchone()[0]:
                     raise RuntimeError("Sin precios: se difiere la copia")
-                if shutil.disk_usage(folder).free < 3 * source.stat().st_size:
+                wal = source.with_name(source.name + ".wal")
+                wal_size = wal.stat().st_size if wal.exists() else 0
+                if shutil.disk_usage(folder).free < 3 * (source.stat().st_size + wal_size):
                     raise RuntimeError("Espacio insuficiente para copia y simulacro")
-                with staging.open("xb") as out, source.open("rb") as original:
-                    shutil.copyfileobj(original, out)
-                    out.flush()
-                    os.fsync(out.fileno())
+                files = [(source, staging)]
+                if wal_size:
+                    files.append((wal, staging.with_name(staging.name + ".wal")))
+                for src, dst in files:
+                    with dst.open("xb") as out, src.open("rb") as original:
+                        shutil.copyfileobj(original, out)
+                        out.flush()
+                        os.fsync(out.fileno())
+        if wal_size:
+            # Recover committed transactions on the private copy, not the live DB.
+            with duckdb.connect(str(staging)) as db:
+                db.execute("CHECKPOINT")
+            if staging.with_name(staging.name + ".wal").exists():
+                raise RuntimeError("WAL no consolidado en la copia")
         pending = folder / f".pending-vps-{tag}.duckdb"
         os.replace(staging, pending)
         try:
