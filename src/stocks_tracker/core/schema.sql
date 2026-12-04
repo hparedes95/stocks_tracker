@@ -982,3 +982,10 @@ CREATE TABLE IF NOT EXISTS snaptrade_state (
   last_attempt TIMESTAMP, last_success TIMESTAMP, error VARCHAR,
   snapshot VARCHAR, previous_snapshot VARCHAR
 );
+
+-- Ultima vela aceptada por activo para el motor intradia de Toshi.
+CREATE TABLE IF NOT EXISTS toshi_last_bar (
+  ticker    VARCHAR PRIMARY KEY,
+  closed_at TIMESTAMP NOT NULL,
+  price     DOUBLE NOT NULL CHECK (isfinite(price) AND price > 0)
+);

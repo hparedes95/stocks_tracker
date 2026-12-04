@@ -12,6 +12,7 @@ from .theme import palette
 PAGE_DESCRIPTIONS = {
     'Asesor de acciones': 'Tus posiciones, sus motivos y los límites de cada análisis.',
     'Predicción y escenarios': 'Escenarios históricos y evaluación de modelos, sin confundirlos con certezas.',
+    'Toshi': 'Supervisa la estrategia automática de BTC y ETH.',
     'Qué se mueve hoy': 'Movimientos, amplitud y contexto del mercado. Distingue el directo del cierre.',
     'Sectores y rotación': 'Compara sectores, horizontes y amplitud antes de interpretar una rotación.',
     'Oportunidades': 'Explora candidatos por criterios comparables; un ranking no es una orden de compra.',
