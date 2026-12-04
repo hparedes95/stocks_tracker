@@ -20,9 +20,20 @@ Las pruebas del despacho comprueban que DuckDB guarda el reclamo antes de llamar
 
 La prueba del panel activa la simulación desde Streamlit, ejecuta dos ciclos con velas sintéticas separadas por cinco minutos y comprueba el historial de decisiones en DuckDB. Después pulsa la parada de emergencia y verifica que la orden simulada pendiente pasa a cancelada y que los ciclos posteriores permanecen bloqueados.
 
+## Validación manual en simulación
+
+El operador informó el 4 de diciembre de 2026 que activó la simulación en `/toshi`, rama `feature/toshi-integration`, revisión `685fd42`, con un almacén local aislado. El panel mostró dos ciclos nuevos y las decisiones persistidas fueron:
+
+| Ciclo (UTC) | BTC | ETH |
+| --- | --- | --- |
+| 18:51:09 | HOLD (`no_signal`) | HOLD (`no_signal`) |
+| 18:56:08 | HOLD (`no_signal`) | HOLD (`no_signal`) |
+
+Tras accionar la parada de emergencia, el siguiente intento mantuvo `HALTED`, el contador quedó en dos y el motor no guardó decisiones adicionales. La cancelación quedó sin verificar en esta sesión porque no había órdenes simuladas pendientes. La prueba automatizada anterior cubre ese caso con velas sintéticas. La sesión manual no contactó con eToro ni modificó el VPS o el `STOP` anterior.
+
 ## Pendiente en Demo
 
-- Verificar identidad y permiso de la cuenta Demo y contrato del ejecutor OpenClaw.
+- El operador confirma que su OpenClaw ya envía órdenes a eToro Demo. Falta verificar que Stocks Tracker pueda usar ese ejecutor, con la identidad y los permisos de la cuenta Demo previstos.
 - Esperar una señal válida. Verificar apertura y cierre mediante evidencia de eToro ligada a la referencia de la orden.
 - Simular caída después de grabar el despacho y pérdida del acuse. Verificar que la conciliación recupera la ejecución o bloquea sin retransmitir.
 - Accionar la parada con órdenes en cola y con confirmaciones pendientes. Verificar que se impiden envíos y sigue disponible la conciliación.
