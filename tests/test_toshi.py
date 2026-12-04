@@ -191,15 +191,17 @@ def test_demo_order_expires_before_dispatch(warehouse, monkeypatch):
 
 
 @pytest.mark.parametrize("kind", ["open", "close"])
-def test_demo_lookup_checks_broker_evidence_without_marking_fill(warehouse, monkeypatch, kind):
+def test_demo_reconciliation_persists_only_a_complete_fill_once(warehouse, monkeypatch, kind):
     monkeypatch.setattr(demo_dispatch, "utcnow", lambda: NOW)
+    monkeypatch.setattr(demo_lookup, "utcnow", lambda: NOW + timedelta(minutes=2))
     order = (
         demo_dispatch.Buy(instrument_id=123, usd=10, stop_loss=95, take_profit=105)
         if kind == "open" else demo_dispatch.Close(instrument_id=123, position_id=10, units=0.1)
     )
     reference = demo_dispatch.enqueue("lookup-fixture", order, expires_at=NOW + timedelta(minutes=5))
     with db.connect() as conn:
-        conn.execute("UPDATE orders SET status = 'claimed' WHERE client_order_id = ?", [str(reference)])
+        conn.execute("UPDATE orders SET status = 'claimed', submitted_at = ? WHERE client_order_id = ?",
+                     [NOW, str(reference)])
 
     lookup = demo_lookup.EtoroDemoLookup("fixture-app", "fixture-user", account_id=1234, customer_id=44)
     stamp = "2026-12-04T12:01:00Z"
@@ -238,7 +240,20 @@ def test_demo_lookup_checks_broker_evidence_without_marking_fill(warehouse, monk
         report["status"]["id"] = 5
     else:
         report["positions"][0]["units"] = 0.01
-    assert lookup.inspect(reference) is None
+    assert not lookup.reconcile(reference)
     with db.connect(read_only=True) as conn:
         assert conn.execute("SELECT status FROM orders").fetchall() == [("claimed",)]
         assert conn.execute("SELECT count(*) FROM fills").fetchone() == (0,)
+
+    if kind == "open":
+        report["status"]["id"] = 3
+    else:
+        report["positions"][0]["units"] = 0.1
+    assert lookup.reconcile(reference)
+    assert not lookup.reconcile(reference)
+    assert demo_dispatch.enqueue("lookup-fixture", order, expires_at=NOW + timedelta(minutes=5)) == reference
+    with db.connect(read_only=True) as conn:
+        saved, = conn.execute("SELECT status, broker_order_id, raw FROM orders").fetchall()
+        assert saved[:2] == ("filled", "42")
+        assert json.loads(saved[2])["verified_fill"]["position_id"] == 10
+        assert conn.execute("SELECT qty, commission FROM fills").fetchall() == [(0.1, None)]

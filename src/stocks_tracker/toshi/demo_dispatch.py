@@ -101,7 +101,7 @@ def enqueue(intent_id: str, order: Buy | Close, *, expires_at: datetime) -> UUID
     if not intent_id.strip() or expires_at.tzinfo is not None or expires_at <= utcnow():
         raise ValueError("La intención requiere identidad y vigencia")
     reference = uuid5(NAMESPACE_URL, f"{MODE}:{intent_id}")
-    payload = json.dumps({"order": order.model_dump(), "expires_at": expires_at.isoformat()})
+    payload = {"order": order.model_dump(), "expires_at": expires_at.isoformat()}
     side = "buy" if isinstance(order, Buy) else "sell"
     with db.connect() as conn:
         saved = conn.execute("""
@@ -109,13 +109,14 @@ def enqueue(intent_id: str, order: Buy | Close, *, expires_at: datetime) -> UUID
                                 status, updated_at, raw)
             VALUES (?, ?, ?, 'etoro', ?, 'market', 'queued', ?, ?)
             ON CONFLICT DO NOTHING RETURNING client_order_id
-        """, [str(reference), intent_id, MODE, side, utcnow(), payload]).fetchone()
+        """, [str(reference), intent_id, MODE, side, utcnow(), json.dumps(payload)]).fetchone()
         if saved is None:
             previous, = conn.execute(
                 "SELECT raw FROM orders WHERE client_order_id = ? AND mode = ?",
                 [str(reference), MODE],
             ).fetchone()
-            if previous != payload:
+            stored = json.loads(previous)
+            if any(stored.get(key) != value for key, value in payload.items()):
                 raise ValueError("La intención ya existe con otro contenido")
     return reference
 

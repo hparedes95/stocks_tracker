@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -10,7 +11,9 @@ import requests
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 
 from ..core import db
+from ..core.timeutils import utcnow
 from .demo_dispatch import MODE, Buy, PositiveID, PositiveNumber, _order
+from .storage import transaction
 
 
 class _Status(BaseModel):
@@ -144,3 +147,42 @@ class EtoroDemoLookup:
                                 units=closed.units, price=closed.rate, occurred=closed.occurred)
         except ValidationError:
             return None
+
+    def reconcile(self, reference: UUID) -> bool:
+        """Asienta únicamente un fill completo confirmado por la consulta eToro."""
+        fill = self.inspect(reference)
+        if fill is None:
+            return False
+
+        order_id, broker_id = str(reference), str(fill.broker_order_id)
+        occurred = fill.occurred.astimezone(UTC).replace(tzinfo=None)
+        now = utcnow()
+        if occurred > now:
+            return False
+        with transaction() as conn:
+            order = conn.execute("""
+                UPDATE orders SET status = 'filled', broker_order_id = ?, filled_qty = ?,
+                    filled_avg_price = ?, filled_at = ?, updated_at = ?,
+                    raw = json_merge_patch(raw, ?)::VARCHAR
+                WHERE mode = ? AND client_order_id = ? AND status IN ('claimed', 'acknowledged')
+                    AND submitted_at <= ?
+                    AND (broker_order_id IS NULL OR broker_order_id = ?)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM orders WHERE mode = ? AND broker_order_id = ?
+                          AND client_order_id <> ?
+                    )
+                RETURNING ticker, side
+            """, [
+                broker_id, fill.units, fill.price, occurred, now,
+                json.dumps({"verified_fill": fill.model_dump(mode="json")}),
+                MODE, order_id, occurred, broker_id, MODE, broker_id, order_id,
+            ]).fetchone()
+            if order is None:
+                return False
+            ticker, side = order
+            conn.execute("""
+                INSERT INTO fills (fill_id, client_order_id, broker_order_id, ticker, side,
+                                   qty, price, filled_at, commission, mode)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+            """, [order_id, order_id, broker_id, ticker, side, fill.units, fill.price, occurred, MODE])
+        return True
