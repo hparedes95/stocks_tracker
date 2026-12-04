@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
 const route = "/toshi/demo/orders";
 const etoro = "https://public-api.etoro.com";
@@ -86,13 +86,27 @@ function brokerRequest(order, env) {
 
 export function demoHandler(env = process.env, http = fetch) {
   return async (req, res) => {
-    if (req.method !== "POST") return send(res, 405, { error: "method" });
+    if (!["GET", "POST"].includes(req.method)) return send(res, 405, { error: "method" });
     if (env.TOSHI_DEMO_GATEWAY_ENABLED !== "1" || !env.TOSHI_DEMO_GATEWAY_SECRET
         || !env.TOSHI_ETORO_APP_KEY || !env.TOSHI_ETORO_USER_KEY) {
       return send(res, 503, { error: "disabled" });
     }
     if (!matchingSecret(req.headers.authorization, env.TOSHI_DEMO_GATEWAY_SECRET)) {
       return send(res, 401, { error: "unauthorized" });
+    }
+    if (req.method === "GET") {
+      try {
+        const instruments = JSON.parse(env.TOSHI_DEMO_INSTRUMENTS ?? "{}");
+        const maxUsd = Number(env.TOSHI_DEMO_MAX_USD);
+        const binding = createHmac("sha256", env.TOSHI_DEMO_GATEWAY_SECRET)
+          .update(env.TOSHI_ETORO_APP_KEY + "\0" + env.TOSHI_ETORO_USER_KEY).digest("hex");
+        if (!positive(maxUsd) || !Object.keys(instruments).length) {
+          return send(res, 503, { error: "policy_unavailable" });
+        }
+        return send(res, 200, { account: "demo", binding, instruments, max_usd: maxUsd });
+      } catch {
+        return send(res, 503, { error: "policy_unavailable" });
+      }
     }
     let order, request;
     try {

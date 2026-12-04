@@ -24,9 +24,9 @@ function purchase() {
   };
 }
 
-async function invoke(transport, order, env = environment, authorization = "Bearer test-secret") {
+async function invoke(transport, order, env = environment, authorization = "Bearer test-secret", method = "POST") {
   const request = Object.assign(Readable.from([Buffer.from(JSON.stringify(order))]), {
-    method: "POST",
+    method,
     headers: { authorization },
   });
   const reply = {};
@@ -46,6 +46,17 @@ test("registers only an exact plugin route", () => {
       assert.equal(route.match, "exact");
     },
   });
+});
+
+test("authenticated readiness advertises limits and a credential binding without sending an order", async () => {
+  const transport = () => { throw new Error("unexpected network operation"); };
+  const reply = await invoke(transport, null, environment, "Bearer test-secret", "GET");
+  assert.equal(reply.status, 200);
+  assert.equal(reply.body.account, "demo");
+  assert.equal(reply.body.max_usd, 25);
+  assert.deepEqual(reply.body.instruments, { 101: "real" });
+  assert.match(reply.body.binding, /^[a-f0-9]{64}$/);
+  assert.equal((await invoke(transport, null, environment, "Bearer wrong", "GET")).status, 401);
 });
 
 test("buy applies the Demo-only path and returns an acknowledgement", async () => {

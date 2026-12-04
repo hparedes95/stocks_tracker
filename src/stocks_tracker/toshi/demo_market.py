@@ -1,0 +1,72 @@
+"""Lecturas de cartera y cotizaciones para admisión de órdenes Demo."""
+
+from datetime import UTC, datetime, timedelta
+
+from pydantic import BaseModel, Field, ValidationError
+
+from .demo_dispatch import PositiveID, PositiveNumber
+from .demo_lookup import EtoroDemoLookup
+
+
+class Position(BaseModel):
+    positionID: PositiveID
+    instrumentID: PositiveID
+    units: PositiveNumber
+
+
+class Portfolio(BaseModel):
+    credit: float = Field(ge=0, allow_inf_nan=False, strict=True)
+    positions: list[Position]
+    orders: list[dict]
+    ordersForOpen: list[dict]
+    ordersForClose: list[dict]
+    mirrors: list[dict] = Field(default_factory=list)
+
+    @property
+    def busy(self) -> bool:
+        return bool(self.orders or self.ordersForOpen or self.ordersForClose or self.mirrors)
+
+
+class _PortfolioResponse(BaseModel):
+    clientPortfolio: Portfolio
+
+
+class Quote(BaseModel):
+    instrumentId: PositiveID
+    quoteType: str
+    date: datetime
+    bid: PositiveNumber
+    ask: PositiveNumber
+
+    def current(self, now: datetime) -> bool:
+        stamp = self.date.replace(tzinfo=UTC) if self.date.tzinfo is None else self.date
+        age = now.replace(tzinfo=UTC) - stamp
+        return (self.quoteType == "realtime" and self.bid <= self.ask
+                and timedelta(0) <= age <= timedelta(seconds=60))
+
+
+class _QuoteResponse(BaseModel):
+    results: list[Quote]
+
+
+class EtoroDemoMarket(EtoroDemoLookup):
+    def portfolio(self) -> Portfolio | None:
+        raw = self._get("/api/v1/trading/info/demo/pnl")
+        if raw is not None:
+            try:
+                return _PortfolioResponse.model_validate_json(raw).clientPortfolio
+            except ValidationError:
+                pass
+        return None
+
+    def quotes(self, ids: set[int]) -> dict[int, Quote]:
+        raw = self._get("/api/v2/market-data/rates",
+                        params={"instrumentIds": ",".join(map(str, sorted(ids)))})
+        if raw is not None:
+            try:
+                rows = _QuoteResponse.model_validate_json(raw).results
+                if len(rows) == len(ids) and {q.instrumentId for q in rows} == ids:
+                    return {q.instrumentId: q for q in rows}
+            except ValidationError:
+                pass
+        return {}

@@ -989,3 +989,9 @@ CREATE TABLE IF NOT EXISTS toshi_last_bar (
   closed_at TIMESTAMP NOT NULL,
   price     DOUBLE NOT NULL CHECK (isfinite(price) AND price > 0)
 );
+
+CREATE TABLE IF NOT EXISTS toshi_demo_last_bar (
+  ticker    VARCHAR PRIMARY KEY,
+  closed_at TIMESTAMP NOT NULL,
+  price     DOUBLE NOT NULL CHECK (isfinite(price) AND price > 0)
+);

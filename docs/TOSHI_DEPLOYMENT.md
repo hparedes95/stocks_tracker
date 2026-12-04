@@ -8,14 +8,74 @@ Usar la misma instalación de Stocks Tracker con los extras `dev` y `data`. Migr
 uv run --no-sync python -m stocks_tracker.toshi.run
 ```
 
-Cada invocación termina al completar el ciclo. Usa la configuración y el DuckDB de Stocks Tracker. Si la base está ocupada se devuelve el código temporal 75 del proyecto. Los eventos operativos pasan por el registro JSONL diario existente.
+Cada invocación termina al completar el ciclo. Usa la configuración y el DuckDB de Stocks Tracker. Si la base está ocupada se devuelve el código temporal 75 del proyecto. Los eventos pasan por el registro JSONL diario existente.
 
-## VPS y reversión
+## Instalar Demo en el VPS
 
-La rama es un incremento de revisión. Para la entrega 24/7, usar una tarea programada del servicio existente de Stocks Tracker, con el mismo entorno Python y almacén. Validar primero la convivencia con el ETL y configurar la retención de los eventos y del diario. Los límites de CPU, RAM y disco del VPS siguen pendientes de una medición conjunta con el dashboard.
+El temporizador ejecuta Stocks Tracker cada cinco minutos y el complemento del Gateway de OpenClaw solo envía órdenes aprobadas a eToro Demo. Telegram y Codex pueden seguir conectados al OpenClaw existente.
 
-La migración añade `toshi_last_bar` de forma transaccional e idempotente mediante `core.db.migrate`. Para revertir el código, desactivar los ciclos y volver a la revisión anterior. Las filas etiquetadas con el modo `toshi_simulated` y la tabla nueva se pueden conservar para auditoría. Si se necesita retirar esos datos, exportarlos primero y eliminar en una transacción solo la tabla añadida y las filas de ese modo en `bot_state`, `bot_positions`, `orders`, `fills` y `decision_log`. El comando `--verify-backups` de `core.db` permite comprobar las copias de migración antes de plantear una restauración completa.
+1. Revisar e integrar el PR. Confirmar que no hay otro ejecutor automático enviando órdenes en la misma cuenta virtual. Pausar su temporizador tras revisar sus órdenes pendientes y conservar su diario y el marcador `STOP`. Este módulo espera una cuenta Demo dedicada, con la cartera vacía para la primera activación y sin órdenes de entrada o de salida pendientes.
+2. Actualizar la instalación actual de Stocks Tracker. Ejecutar su migración de DuckDB con `.venv/bin/python -m stocks_tracker.core.db --migrate`. La migración añade las tablas de observaciones para simulación y Demo dentro de la base existente.
+3. Instalar el complemento en la instancia existente con `openclaw plugins install "$HOME/stocks_tracker/integrations/openclaw-toshi"`, adaptando la ruta a la instalación. La versión instalada debe admitir `registerHttpRoute`. Mantener el Gateway en loopback o con HTTPS autorizado. [Instalación de complementos de OpenClaw](https://docs.openclaw.ai/cli/plugins/install)
+4. Crear el archivo privado de configuración del temporizador en `~/.config/stocks-tracker/toshi-demo.env` con permisos 0600. Apuntar `TOSHI_DEMO_POLICY` a un JSON privado como el ejemplo de abajo. Usar la misma pareja de credenciales eToro Demo en el Gateway y el temporizador. El Gateway prueba su coincidencia mediante un HMAC al iniciar cada ciclo.
 
-Para eToro Demo se requiere una vía operativa al OpenClaw existente y acceso verificado a la cuenta virtual mediante las credenciales gestionadas del entorno. La configuración de Cloud utilizada para este incremento carece de esas conexiones. La cola de simulación carece de permisos de despacho y no se importará a Demo.
+| Variable | Dónde | Función |
+| --- | --- | --- |
+| `TOSHI_DEMO_GATEWAY_SECRET` | Gateway y temporizador | Secreto dedicado de la ruta del complemento |
+| `TOSHI_ETORO_APP_KEY`, `TOSHI_ETORO_USER_KEY` | Gateway y temporizador | Credenciales de la cuenta virtual eToro |
+| `TOSHI_DEMO_GATEWAY_ENABLED=1` | Gateway | Habilita la ruta autenticada. El estado del motor requiere activación aparte |
+| `TOSHI_DEMO_INSTRUMENTS` | Gateway | Mapa JSON de ID eToro a modo de liquidación aprobado a x1 |
+| `TOSHI_DEMO_MAX_USD` | Gateway | Nominal máximo por compra aprobado por el operador |
+| `TOSHI_DEMO_POLICY` | Temporizador | Ruta absoluta al JSON privado |
+| `TOSHI_DEMO_GATEWAY_URL` | Temporizador | Opcional. Usa `http://127.0.0.1:18789` por defecto. Se admite HTTPS para otra dirección |
 
-El complemento del Gateway vive en `integrations/openclaw-toshi`. Para probarlo en una instancia aislada se necesita una versión de OpenClaw que admita `registerHttpRoute`, TLS y un secreto dedicado para la ruta `/toshi/demo/orders`. El proceso del Gateway requiere `TOSHI_DEMO_GATEWAY_SECRET`, `TOSHI_ETORO_APP_KEY` y `TOSHI_ETORO_USER_KEY`. Se configura `TOSHI_DEMO_INSTRUMENTS` como mapa JSON de ID de instrumento a tipo de liquidación aprobado por eToro Demo a x1, y `TOSHI_DEMO_MAX_USD` como tope aprobado por orden. La ruta queda cerrada hasta establecer `TOSHI_DEMO_GATEWAY_ENABLED=1`. Mantenerla cerrada mientras se valida la admisión y conciliación de Demo.
+Configurar el modo de liquidación publicado por eToro Demo para cada instrumento. El valor `real` de ese campo describe el tipo de instrumento. Las rutas de trading del complemento están fijadas a Demo.
+
+Ejemplo de estructura. Sustituir los IDs de ejemplo por los IDs comprobados y aprobar los límites con la política de la cuenta virtual antes de habilitar.
+
+```json
+{
+  "account_id": 0,
+  "customer_id": 0,
+  "instruments": {"BTC-USD": 0, "ETH-USD": 0},
+  "order_usd": 10,
+  "cost_reserve_usd": 2,
+  "daily_budget_usd": 12,
+  "total_budget_usd": 24,
+  "stop_file": "/ruta/privada/STOP"
+}
+```
+
+Usar en `stop_file` la ruta absoluta del marcador operativo existente. La activación y los nuevos envíos se bloquean mientras exista. El módulo nunca quita el marcador. Los presupuestos limitan el nominal bruto acumulado más una reserva de costes. Los cierres y beneficios no reponen ese presupuesto. Los valores anteriores son ilustrativos.
+
+## Comprobar y habilitar
+
+Los ejemplos usan `$HOME/stocks_tracker`. Adaptar `WorkingDirectory` y `ExecStart` de la unidad a la instalación actual antes de copiarla. Mantener el mismo usuario de servicio que abre DuckDB.
+
+```bash
+systemd-run --user --wait --collect --pipe \
+  --property="WorkingDirectory=$HOME/stocks_tracker" \
+  --property="EnvironmentFile=$HOME/.config/stocks-tracker/toshi-demo.env" \
+  "$HOME/stocks_tracker/.venv/bin/python" -m stocks_tracker.toshi.run_demo --check
+```
+
+`--check` comprueba la ruta autenticada de OpenClaw, el tope, los instrumentos y las lecturas eToro con cotizaciones recientes. Realiza únicamente solicitudes GET. La comprobación no acredita una ejecución de órdenes.
+
+Tras revisar la configuración y autorizar la primera ejecución Demo, repetir el comando anterior con `--enable`. Copiar las unidades de `deploy/systemd/` a las unidades de usuario, recargar y habilitar el temporizador:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now stocks-tracker-toshi-demo.timer
+systemctl --user list-timers stocks-tracker-toshi-demo.timer
+journalctl --user -u stocks-tracker-toshi-demo.service -n 30 --no-pager
+```
+
+Verificar que el gestor del usuario se mantiene activo tras cerrar sesión de acuerdo con la configuración del VPS. Medir CPU, RAM, disco y convivencia con el ETL durante un periodo de Demo. La sección **eToro Demo** de `/toshi` muestra el estado, los pendientes y las ejecuciones confirmadas.
+
+## Parada, incidentes y reversión
+
+La **Parada de emergencia Demo** del panel o `python -m stocks_tracker.toshi.run_demo --halt` bloquea nuevos envíos y cancela las órdenes locales sin reclamar. Los envíos ya iniciados siguen sujetos a conciliación. Conservar el temporizador si se quiere seguir consultando esos envíos durante la parada. Para detener también las consultas, deshabilitar el temporizador tras revisar los pendientes.
+
+Un cierre con acuse perdido sin ID, una ejecución parcial, una posición no reconocida o una posición que desaparece de la cartera por un cierre externo requieren revisión. El motor bloquea nuevos envíos ante esas discrepancias. Conservar los UUID y el diario. Verificar el estado en eToro antes de cualquier reactivación.
+
+Para revertir el código, detener los ciclos y volver a la revisión anterior. Conservar las tablas y filas `toshi_simulated` y `toshi_etoro_demo` para auditoría. El comando `--verify-backups` de `core.db` comprueba las copias de migración antes de plantear una restauración completa.

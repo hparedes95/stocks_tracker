@@ -6,6 +6,7 @@ from duckdb import TransactionException
 from stocks_tracker.app.components.design import page_header
 from stocks_tracker.app.runtime_reads import prepare_schema
 from stocks_tracker.core.db import AlmacenOcupado, connect
+from stocks_tracker.toshi import demo_cycle, demo_dispatch
 from stocks_tracker.toshi.engine import (
     FEE_RATE,
     INITIAL_CASH,
@@ -45,11 +46,17 @@ try:
             SELECT count(DISTINCT run_id), max(logged_at)
             FROM decision_log WHERE mode = ?
         """, [MODE]).fetchone()
+        demo_state = db.execute("SELECT state FROM bot_state WHERE mode = ?", [demo_dispatch.MODE]).fetchone()
+        demo_pending, demo_fills = db.execute("""
+            SELECT COUNT(*) FILTER (WHERE status IN ('queued', 'claimed', 'acknowledged')),
+                   COUNT(*) FILTER (WHERE status = 'filled')
+            FROM orders WHERE mode = ?
+        """, [demo_dispatch.MODE]).fetchone()
 except AlmacenOcupado:
     st.warning("Otra tarea está usando la base de datos. Recarga la página para volver a intentar.")
     st.stop()
 
-st.info("Simulación local · OpenClaw y eToro Demo pendientes de conexión")
+st.info("Simulación local")
 labels = {"RUNNING": "Habilitado", "DISABLED": "Desactivado", "HALTED": "Parada de emergencia"}
 status, balance, performance = st.columns(3)
 status.metric("Estado", labels[state])
@@ -91,3 +98,14 @@ with orders_tab:
     st.dataframe(orders, hide_index=True)
 with decisions_tab:
     st.dataframe(decisions, hide_index=True)
+
+with st.expander("eToro Demo"):
+    demo_label = labels[demo_state[0]] if demo_state else "Desactivado"
+    st.caption(f"Estado {demo_label} · Órdenes pendientes {demo_pending} · Ejecuciones confirmadas {demo_fills}")
+    if st.button("Parada de emergencia Demo", disabled=demo_state is None or demo_state[0] == "HALTED"):
+        try:
+            demo_cycle.set_state("HALTED")
+        except (AlmacenOcupado, TransactionException):
+            st.warning("No se aplicó la parada Demo debido a otra escritura. Vuelve a pulsar el botón.")
+        else:
+            st.rerun()

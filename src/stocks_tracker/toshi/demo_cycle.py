@@ -1,0 +1,277 @@
+"""Ciclo autónomo de Stocks Tracker para una cuenta dedicada eToro Demo."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+from datetime import timedelta
+from pathlib import Path
+from typing import Annotated
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from ..core import db
+from ..core.ids import ulid
+from ..core.timeutils import utcnow
+from ..providers.base import ProviderError
+from ..providers.yfinance_provider import YFinanceProvider
+from .demo_dispatch import (
+    MODE,
+    Buy,
+    Close,
+    OpenClawDemo,
+    PositiveID,
+    PositiveNumber,
+    dispatch,
+    enqueue,
+)
+from .demo_market import EtoroDemoMarket, Portfolio
+from .engine import MAX_BAR_AGE, STOP_LOSS, STRATEGY, TAKE_PROFIT, TICKERS, decide, fresh_bars
+from .storage import transaction
+
+MAX_SPREAD = 0.02
+MAX_PRICE_DIVERGENCE = 0.02
+ORDER_LIFETIME = timedelta(seconds=30)
+
+
+class Policy(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    account_id: PositiveID
+    customer_id: PositiveID
+    instruments: dict[str, Annotated[int, Field(gt=0, le=2**31 - 1, strict=True)]]
+    order_usd: PositiveNumber
+    cost_reserve_usd: PositiveNumber
+    daily_budget_usd: PositiveNumber
+    total_budget_usd: PositiveNumber
+    stop_file: Path
+
+    @model_validator(mode="after")
+    def check_limits(self) -> Policy:
+        if (set(self.instruments) != set(TICKERS)
+                or len(set(self.instruments.values())) != len(TICKERS)):
+            raise ValueError("Se requiere un instrumento Demo distinto para BTC y ETH")
+        if not self.order_usd + self.cost_reserve_usd <= self.daily_budget_usd <= self.total_budget_usd:
+            raise ValueError("El nominal y la reserva deben caber dentro de los presupuestos")
+        if not self.stop_file.is_absolute() or not self.stop_file.parent.is_dir():
+            raise ValueError("STOP debe apuntar a un directorio existente del operador")
+        return self
+
+    @property
+    def account(self) -> str:
+        return f"etoro_demo:{self.account_id}:{self.customer_id}"
+
+    @property
+    def stopped(self) -> bool:
+        try:
+            self.stop_file.lstat()
+        except FileNotFoundError:
+            return not self.stop_file.parent.is_dir()
+        except OSError:
+            return True
+        return True
+
+    @property
+    def reserve(self) -> float:
+        return self.order_usd + self.cost_reserve_usd
+
+
+def set_state(state: str, *, policy: Policy | None = None) -> None:
+    if state not in {"RUNNING", "DISABLED", "HALTED"} or (state == "RUNNING" and policy is None):
+        raise ValueError("Estado o política Demo inválidos")
+    now = utcnow()
+    with transaction() as conn:
+        prior = conn.execute("SELECT rearm_note FROM bot_state WHERE mode = ?", [MODE]).fetchone()
+        binding = prior[0] if prior else None
+        if policy is not None and binding not in (None, policy.account):
+            raise ValueError("El diario Demo pertenece a otra cuenta")
+        conn.execute("""
+            INSERT INTO bot_state (mode, state, rearm_note, updated_at) VALUES (?, ?, ?, ?)
+            ON CONFLICT (mode) DO UPDATE SET state = excluded.state,
+                rearm_note = excluded.rearm_note, updated_at = excluded.updated_at
+        """, [MODE, state, policy.account if policy is not None else binding, now])
+        if state != "RUNNING":
+            conn.execute("""
+                UPDATE orders SET status = 'cancelled', updated_at = ?, reject_reason = ?
+                WHERE mode = ? AND status = 'queued'
+            """, [now, state, MODE])
+
+
+def _owned(conn) -> list:
+    return conn.execute("""
+        SELECT ticker, (raw::JSON->'order'->>'instrument_id')::BIGINT,
+               (raw::JSON->'verified_fill'->>'position_id')::BIGINT, filled_qty, filled_avg_price
+        FROM orders b WHERE b.mode = ? AND b.side = 'buy' AND b.status = 'filled'
+          AND NOT EXISTS (
+              SELECT 1 FROM orders c WHERE c.mode = b.mode AND c.side = 'sell'
+                AND c.status = 'filled'
+                AND (c.raw::JSON->'verified_fill'->>'position_id') =
+                    (b.raw::JSON->'verified_fill'->>'position_id')
+          )
+    """, [MODE]).fetchall()
+
+
+class DemoCycle:
+    def __init__(self, policy: Policy, gateway: OpenClawDemo, broker: EtoroDemoMarket,
+                 *, binding: str, provider=None):
+        self.policy = policy
+        self.gateway = gateway
+        self.broker = broker
+        self.binding = binding
+        self.provider = provider if provider is not None else YFinanceProvider()
+        self.ids = set(policy.instruments.values())
+
+    def check(self) -> bool:
+        """Comprueba conexiones Demo con consultas de lectura."""
+        if not self.gateway.ready(self.binding, self.ids, self.policy.order_usd):
+            return False
+        portfolio = self.broker.portfolio()
+        quotes = self.broker.quotes(self.ids)
+        now = utcnow()
+        return (portfolio is not None and set(quotes) == self.ids
+                and all(q.current(now) for q in quotes.values()))
+
+    def run(self) -> str:
+        with db.connect(read_only=True) as conn:
+            state = conn.execute("SELECT state, rearm_note FROM bot_state WHERE mode = ?", [MODE]).fetchone()
+            outstanding = conn.execute("""
+                SELECT client_order_id FROM orders WHERE mode = ?
+                  AND status IN ('claimed', 'acknowledged')
+            """, [MODE]).fetchall()
+
+        if state is None or state[1] is None:
+            return "disabled"
+        if state[1] != self.policy.account:
+            return "account_changed"
+        if outstanding:
+            reconciled = [self.broker.reconcile(UUID(row[0])) for row in outstanding]
+            return "reconciled" if all(reconciled) else "awaiting_reconciliation"
+        if state[0] != "RUNNING" or self.policy.stopped:
+            return "stopped"
+        if not self.gateway.ready(self.binding, self.ids, self.policy.order_usd):
+            return "gateway_unavailable"
+
+        try:
+            quotes = self.provider.fetch_quotes(list(TICKERS), closed_only=True)
+        except ProviderError:
+            return "signal_feed_unavailable"
+        portfolio = self.broker.portfolio()
+        market = self.broker.quotes(self.ids)
+        now = utcnow()
+        if portfolio is None or set(market) != self.ids or not all(q.current(now) for q in market.values()):
+            return "broker_data_unavailable"
+
+        candidate = self._evaluate(quotes, portfolio, market, now)
+        if isinstance(candidate, str):
+            return candidate
+        ticker, stamp, order = candidate
+        reference = enqueue(f"{STRATEGY}:{ticker}:{stamp.isoformat()}:{order.action}", order,
+                            expires_at=min(now + ORDER_LIFETIME, stamp + MAX_BAR_AGE), ticker=ticker,
+                            cost_reserve_usd=self.policy.cost_reserve_usd if isinstance(order, Buy) else None)
+        return dispatch(reference, self.gateway, stop_file=self.policy.stop_file)
+
+    def _evaluate(self, quotes, portfolio: Portfolio, market, now):
+        bars = fresh_bars(quotes, now)
+        with transaction() as conn:
+            # Una orden en cola que no llegó a reclamarse se vuelve a evaluar
+            # desde otra vela. Los envíos reclamados se concilian en run().
+            conn.execute("""
+                UPDATE orders SET status = 'cancelled', updated_at = ?,
+                    reject_reason = 'cycle_interrupted'
+                WHERE mode = ? AND status = 'queued'
+            """, [now, MODE])
+            positions = _owned(conn)
+            if portfolio.busy:
+                return "broker_pending_orders"
+            expected = {(row[2], row[1], row[3]) for row in positions}
+            observed = {(pos.positionID, pos.instrumentID, pos.units) for pos in portfolio.positions}
+            if len(positions) > 1 or len(portfolio.positions) != len(positions) or observed != expected:
+                return "position_mismatch"
+            own = positions[0] if positions else None
+            if own and self.policy.instruments.get(own[0]) != own[1]:
+                return "instrument_changed"
+
+            budget = self._budget_allows(conn, now)
+            candidate = None
+            run_id = ulid()
+            for ticker in TICKERS:
+                bar = bars.get(ticker)
+                prior = conn.execute(
+                    "SELECT closed_at, price FROM toshi_demo_last_bar WHERE ticker = ?", [ticker],
+                ).fetchone()
+                instrument = self.policy.instruments[ticker]
+                rate = market[instrument]
+                position = own if own and own[0] == ticker else None
+                action, reason = decide(bar, prior, position[4] if position else None, check_protection=False)
+                if position and rate.bid <= position[4] * (1 - STOP_LOSS):
+                    action, reason = "CLOSE", "broker_stop_loss"
+                elif position and rate.bid >= position[4] * (1 + TAKE_PROFIT):
+                    action, reason = "CLOSE", "broker_take_profit"
+
+                if action == "BUY":
+                    if (own or candidate or not budget or portfolio.credit < self.policy.reserve
+                            or (rate.ask - rate.bid) / rate.bid > MAX_SPREAD
+                            or abs(rate.ask / bar[1] - 1) > MAX_PRICE_DIVERGENCE
+                            or bar[0] + MAX_BAR_AGE <= now):
+                        action, reason = "HOLD", "admission_limit"
+                    else:
+                        candidate = (ticker, bar[0], Buy(
+                            instrument_id=instrument, usd=self.policy.order_usd,
+                            stop_loss=rate.ask * (1 - STOP_LOSS),
+                            take_profit=rate.ask * (1 + TAKE_PROFIT),
+                        ))
+                elif action == "CLOSE":
+                    # Para proteger una posición, el precio reciente de eToro
+                    # puede justificar un cierre incluso con Yahoo atrasado.
+                    stamp = bar[0] if reason == "negative_momentum" else now
+                    if stamp + MAX_BAR_AGE <= now:
+                        action, reason = "HOLD", "stale_close_signal"
+                    else:
+                        candidate = (ticker, stamp, Close(
+                            instrument_id=instrument, position_id=position[2], units=position[3],
+                        ))
+
+                if bar and (prior is None or bar[0] > prior[0]):
+                    conn.execute("""
+                        INSERT INTO toshi_demo_last_bar VALUES (?, ?, ?) ON CONFLICT (ticker)
+                        DO UPDATE SET closed_at = excluded.closed_at, price = excluded.price
+                    """, [ticker, *bar])
+                conn.execute("""
+                    INSERT INTO decision_log
+                        (decision_id, run_id, logged_at, mode, strategy_id, ticker, decision,
+                         reason_code, context)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, [f"{run_id}:{ticker}", run_id, now, MODE, STRATEGY, ticker, action, reason,
+                      json.dumps({"bar_closed_at": bar[0].isoformat(), "price": bar[1]} if bar else {})])
+        return candidate if candidate is not None else "hold"
+
+    def _budget_allows(self, conn, now) -> bool:
+        # Presupuesto bruto acumulado. Las ventas, los beneficios y los
+        # rechazos no reponen el presupuesto automáticamente.
+        day, total = conn.execute("""
+            SELECT coalesce(sum(reserved) FILTER (WHERE submitted_at >= date_trunc('day', ?::TIMESTAMP)), 0),
+                   coalesce(sum(reserved), 0)
+            FROM (
+                SELECT submitted_at,
+                    (raw::JSON->'order'->>'usd')::DOUBLE
+                        + coalesce((raw::JSON->>'cost_reserve_usd')::DOUBLE, ?) AS reserved
+                FROM orders WHERE mode = ? AND side = 'buy' AND submitted_at IS NOT NULL
+                  AND status <> 'cancelled'
+            )
+        """, [now, self.policy.cost_reserve_usd, MODE]).fetchone()
+        return (day + self.policy.reserve <= self.policy.daily_budget_usd
+                and total + self.policy.reserve <= self.policy.total_budget_usd)
+
+
+def configured_cycle() -> DemoCycle:
+    env = os.environ
+    policy = Policy.model_validate_json(Path(env["TOSHI_DEMO_POLICY"]).read_text(encoding="utf-8"))
+    bearer = env["TOSHI_DEMO_GATEWAY_SECRET"]
+    app, user = env["TOSHI_ETORO_APP_KEY"], env["TOSHI_ETORO_USER_KEY"]
+    binding = hmac.new(bearer.encode(), (app + "\0" + user).encode(), hashlib.sha256).hexdigest()
+    gateway = OpenClawDemo(env.get("TOSHI_DEMO_GATEWAY_URL", "http://127.0.0.1:18789"), bearer)
+    market = EtoroDemoMarket(app, user, account_id=policy.account_id, customer_id=policy.customer_id)
+    return DemoCycle(policy, gateway, market, binding=binding)

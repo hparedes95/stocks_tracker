@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -65,26 +66,46 @@ class DispatchUncertain(RuntimeError):
 class OpenClawDemo:
     def __init__(self, base_url: str, bearer: str):
         parts = urlsplit(base_url)
-        if (parts.scheme != "https" or not parts.hostname or parts.path not in ("", "/")
+        loopback = parts.scheme == "http" and parts.hostname == "127.0.0.1"
+        if ((parts.scheme != "https" and not loopback) or not parts.hostname or parts.path not in ("", "/")
                 or parts.username is not None or parts.query or parts.fragment or not bearer.strip()):
-            raise ValueError("Se requiere una URL HTTPS base y una credencial del Gateway")
+            raise ValueError("Se requiere una URL base HTTPS o loopback y una credencial del Gateway")
         self._url = base_url.rstrip("/") + ROUTE
-        self._bearer = bearer
+        self._headers = {"Authorization": f"Bearer {bearer}"}
+        self._loopback = loopback
+
+    def _request(self, method, **kwargs):
+        options = dict(headers=self._headers, timeout=(3, 10), allow_redirects=False, **kwargs)
+        if self._loopback:
+            with requests.Session() as session:
+                session.trust_env = False
+                return getattr(session, method)(self._url, **options)
+        return getattr(requests, method)(self._url, **options)
+
+    def ready(self, binding: str, instrument_ids: set[int], usd: float) -> bool:
+        try:
+            response = self._request("get")
+            if response.status_code != 200:
+                return False
+            data = response.json()
+            return (data["account"] == "demo" and data["binding"] == binding
+                    and data["max_usd"] >= usd
+                    and all(data["instruments"].get(str(instrument)) in ("real", "cfd")
+                            for instrument in instrument_ids))
+        except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
+            return False
 
     def submit(
         self, order: Buy | Close, reference: UUID, *, expires_at: datetime
     ) -> Acknowledgement:
         try:
-            response = requests.post(
-                self._url,
-                headers={"Authorization": f"Bearer {self._bearer}"},
+            response = self._request(
+                "post",
                 json={
                     "reference_id": str(reference),
                     "expires_at": expires_at.replace(tzinfo=UTC).isoformat(),
                     **order.model_dump(),
                 },
-                timeout=(3, 10),
-                allow_redirects=False,
             )
             if response.status_code not in {200, 202}:
                 raise DispatchUncertain("Respuesta no concluyente del Gateway")
@@ -96,32 +117,37 @@ class OpenClawDemo:
         return receipt
 
 
-def enqueue(intent_id: str, order: Buy | Close, *, expires_at: datetime) -> UUID:
+def enqueue(
+    intent_id: str, order: Buy | Close, *, expires_at: datetime, ticker: str | None = None,
+    cost_reserve_usd: float | None = None,
+) -> UUID:
     """Persiste la intención aprobada. Su identidad no cambia al volver a procesarla."""
     if not intent_id.strip() or expires_at.tzinfo is not None or expires_at <= utcnow():
         raise ValueError("La intención requiere identidad y vigencia")
     reference = uuid5(NAMESPACE_URL, f"{MODE}:{intent_id}")
     payload = {"order": order.model_dump(), "expires_at": expires_at.isoformat()}
+    if cost_reserve_usd is not None:
+        payload["cost_reserve_usd"] = cost_reserve_usd
     side = "buy" if isinstance(order, Buy) else "sell"
     with db.connect() as conn:
         saved = conn.execute("""
-            INSERT INTO orders (client_order_id, intent_id, mode, broker, side, order_type,
+            INSERT INTO orders (client_order_id, intent_id, mode, broker, ticker, side, order_type,
                                 status, updated_at, raw)
-            VALUES (?, ?, ?, 'etoro', ?, 'market', 'queued', ?, ?)
+            VALUES (?, ?, ?, 'etoro', ?, ?, 'market', 'queued', ?, ?)
             ON CONFLICT DO NOTHING RETURNING client_order_id
-        """, [str(reference), intent_id, MODE, side, utcnow(), json.dumps(payload)]).fetchone()
+        """, [str(reference), intent_id, MODE, ticker, side, utcnow(), json.dumps(payload)]).fetchone()
         if saved is None:
-            previous, = conn.execute(
-                "SELECT raw FROM orders WHERE client_order_id = ? AND mode = ?",
+            previous, stored_ticker = conn.execute(
+                "SELECT raw, ticker FROM orders WHERE client_order_id = ? AND mode = ?",
                 [str(reference), MODE],
             ).fetchone()
             stored = json.loads(previous)
-            if any(stored.get(key) != value for key, value in payload.items()):
+            if ticker != stored_ticker or any(stored.get(key) != value for key, value in payload.items()):
                 raise ValueError("La intención ya existe con otro contenido")
     return reference
 
 
-def dispatch(reference: UUID, gateway: OpenClawDemo) -> str:
+def dispatch(reference: UUID, gateway: OpenClawDemo, *, stop_file=None) -> str:
     """Reclama antes de llamar al Gateway y conserva pendientes tras desconexiones."""
     now = utcnow()
     with transaction() as conn:
@@ -157,6 +183,19 @@ def dispatch(reference: UUID, gateway: OpenClawDemo) -> str:
         """, [now, now, MODE, str(reference), MODE]).fetchone()
         if claimed is None:
             return "blocked"
+    with db.connect(read_only=True) as conn:
+        running = conn.execute(
+            "SELECT 1 FROM bot_state WHERE mode = ? AND state = 'RUNNING'", [MODE],
+        ).fetchone()
+    if running is None or (stop_file is not None and os.path.lexists(stop_file)):
+        # A durable claim already exists. Release only this claim, whose POST
+        # has not started, while leaving any other in-flight order untouched.
+        with db.connect() as conn:
+            conn.execute("""
+                UPDATE orders SET status = 'cancelled', updated_at = ?, reject_reason = 'STOP'
+                WHERE mode = ? AND client_order_id = ? AND status = 'claimed'
+            """, [utcnow(), MODE, str(reference)])
+        return "stopped"
     try:
         receipt = gateway.submit(order, reference, expires_at=expires_at)
     except DispatchUncertain:

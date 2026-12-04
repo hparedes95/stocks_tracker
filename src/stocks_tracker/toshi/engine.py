@@ -57,7 +57,7 @@ def cash_balance(db) -> float:
     return INITIAL_CASH + change
 
 
-def _fresh_bars(quotes: pd.DataFrame, now: datetime) -> dict[str, tuple[datetime, float]]:
+def fresh_bars(quotes: pd.DataFrame, now: datetime) -> dict[str, tuple[datetime, float]]:
     required = {"ticker", "source", "price", "bar_closed_at"}
     if not required.issubset(quotes.columns):
         return {}
@@ -78,23 +78,22 @@ def _fresh_bars(quotes: pd.DataFrame, now: datetime) -> dict[str, tuple[datetime
     return bars
 
 
-def _decision(bar, prior, position) -> tuple[str, str]:
+def decide(bar, prior, entry, *, check_protection: bool = True) -> tuple[str, str]:
     if bar is None:
         return "HOLD", "no_fresh_bar"
     stamp, price = bar
     if prior and stamp <= prior[0]:
         return "HOLD", "bar_already_seen"
-    if position:
-        entry = position[2]
+    if entry is not None and check_protection:
         if price <= entry * (1 - STOP_LOSS):
             return "CLOSE", "stop_loss"
         if price >= entry * (1 + TAKE_PROFIT):
             return "CLOSE", "take_profit"
     if prior and timedelta(minutes=1) <= stamp - prior[0] <= MAX_BAR_GAP:
         change = price / prior[1] - 1
-        if position and change <= -MOMENTUM:
+        if entry is not None and change <= -MOMENTUM:
             return "CLOSE", "negative_momentum"
-        if not position and change >= MOMENTUM:
+        if entry is None and change >= MOMENTUM:
             return "BUY", "positive_momentum"
     return "HOLD", "no_signal"
 
@@ -147,7 +146,7 @@ def _settle_order(db, bars, now) -> None:
 def run_cycle(quotes: pd.DataFrame, *, now: datetime | None = None) -> str:
     """Evalúa un lote y deja una decisión por activo; los fills locales usan otra vela."""
     now = utcnow() if now is None else now
-    bars = _fresh_bars(quotes, now)
+    bars = fresh_bars(quotes, now)
     with transaction() as db:
         state = get_state(db)
         if state != "RUNNING":
@@ -167,7 +166,7 @@ def run_cycle(quotes: pd.DataFrame, *, now: datetime | None = None) -> str:
             prior = db.execute("SELECT closed_at, price FROM toshi_last_bar WHERE ticker = ?",
                                [ticker]).fetchone()
             own = position if position and position[0] == ticker else None
-            action, reason = _decision(bar, prior, own)
+            action, reason = decide(bar, prior, own[2] if own else None)
             if action != "HOLD":
                 if pending or (position and action == "BUY"):
                     action, reason = "HOLD", "exposure_limit"

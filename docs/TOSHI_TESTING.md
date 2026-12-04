@@ -20,6 +20,8 @@ Las pruebas del despacho comprueban que DuckDB guarda el reclamo antes de llamar
 
 La prueba de conciliación verifica un BUY y un CLOSE con respuestas de prueba del bróker. Un fill completo actualiza la orden y crea exactamente una fila en `fills`, incluso tras repetir la conciliación. Una ejecución parcial permanece pendiente.
 
+La prueba del ciclo automático cubre la pérdida del acuse de compra, la recuperación por referencia, el cierre de la posición propia y la conciliación durante una parada. Los casos de efectivo insuficiente, presupuesto agotado, cotización atrasada, una posición ajena y el marcador STOP verifican que el ciclo se abstiene de enviar.
+
 La prueba del panel activa la simulación desde Streamlit, ejecuta dos ciclos con velas sintéticas separadas por cinco minutos y comprueba el historial de decisiones en DuckDB. Después pulsa la parada de emergencia y verifica que la orden simulada pendiente pasa a cancelada y que los ciclos posteriores permanecen bloqueados.
 
 ## Validación manual en simulación
