@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
+import requests
 from streamlit.testing.v1 import AppTest
 
 from stocks_tracker.core import db
 from stocks_tracker.core.config import project_root
 from stocks_tracker.providers import yfinance_provider as yahoo
-from stocks_tracker.toshi import engine
+from stocks_tracker.toshi import demo_dispatch, demo_lookup, engine
 
 NOW = datetime(2026, 12, 4, 12)
 BTC = "BTC-USD"
@@ -117,3 +119,119 @@ def test_yahoo_quote_keeps_arrival_and_completed_bar_times_distinct(monkeypatch)
     assert latest.price == 120
     assert latest.bar_closed_at == periods[1] + timedelta(minutes=1)
     assert latest.as_of == formal.as_of
+
+
+@pytest.mark.parametrize("reply", ["accepted", "timeout", "wrong_reference", "redirect"])
+def test_demo_dispatch_claims_before_request_and_never_resends(warehouse, monkeypatch, reply):
+    monkeypatch.setattr(demo_dispatch, "utcnow", lambda: NOW)
+    gateway = demo_dispatch.OpenClawDemo("https://gateway.example", "fixture")
+    order = demo_dispatch.Buy(instrument_id=123, usd=10, stop_loss=95, take_profit=105)
+    later = NOW + timedelta(minutes=5)
+    reference = demo_dispatch.enqueue("signal-one", order, expires_at=later)
+    assert demo_dispatch.enqueue("signal-one", order, expires_at=later) == reference
+    with pytest.raises(ValueError, match="otro contenido"):
+        demo_dispatch.enqueue("signal-one", order, expires_at=later + timedelta(minutes=1))
+    other = demo_dispatch.enqueue("signal-two", order, expires_at=later)
+
+    def send(url, *, json: dict, allow_redirects, **_):
+        assert url == "https://gateway.example/toshi/demo/orders"
+        assert not allow_redirects
+        assert json["reference_id"] == str(reference)
+        assert json["account"] == "demo"
+        assert json["expires_at"] == "2026-12-04T12:05:00+00:00"
+        with db.connect(read_only=True) as conn:
+            assert conn.execute(
+                "SELECT status FROM orders WHERE client_order_id = ?", [str(reference)],
+            ).fetchone() == ("claimed",)
+        calls.append(url)
+        if reply == "timeout":
+            raise requests.Timeout
+        return SimpleNamespace(
+            status_code=307 if reply == "redirect" else 202,
+            content=encode_receipt(reference if reply != "wrong_reference" else other),
+        )
+
+    def encode_receipt(ref):
+        return json.dumps({
+            "account": "demo", "reference_id": str(ref), "broker_order_id": 42,
+        }).encode()
+
+    calls = []
+    monkeypatch.setattr(demo_dispatch.requests, "post", send)
+    assert demo_dispatch.dispatch(reference, gateway) == "blocked"
+    assert not calls
+    with db.connect() as conn:
+        conn.execute("INSERT INTO bot_state (mode, state) VALUES (?, 'RUNNING')",
+                     [demo_dispatch.MODE])
+
+    expected = "acknowledged" if reply == "accepted" else "uncertain"
+    assert demo_dispatch.dispatch(reference, gateway) == expected
+    assert demo_dispatch.dispatch(reference, gateway) == "not_queued"
+    assert demo_dispatch.dispatch(other, gateway) == "blocked"
+    assert len(calls) == 1
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT count(*) FROM fills").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM bot_positions").fetchone() == (0,)
+
+
+def test_demo_order_expires_before_dispatch(warehouse, monkeypatch):
+    monkeypatch.setattr(demo_dispatch, "utcnow", lambda: NOW)
+    order = demo_dispatch.Close(instrument_id=123, position_id=10, units=0.005)
+    reference = demo_dispatch.enqueue("close-position", order, expires_at=NOW + timedelta(seconds=1))
+    monkeypatch.setattr(demo_dispatch, "utcnow", lambda: NOW + timedelta(seconds=1))
+    gateway = demo_dispatch.OpenClawDemo("https://gateway.example", "fixture")
+    assert demo_dispatch.dispatch(reference, gateway) == "expired"
+
+
+@pytest.mark.parametrize("kind", ["open", "close"])
+def test_demo_lookup_checks_broker_evidence_without_marking_fill(warehouse, monkeypatch, kind):
+    monkeypatch.setattr(demo_dispatch, "utcnow", lambda: NOW)
+    order = (
+        demo_dispatch.Buy(instrument_id=123, usd=10, stop_loss=95, take_profit=105)
+        if kind == "open" else demo_dispatch.Close(instrument_id=123, position_id=10, units=0.1)
+    )
+    reference = demo_dispatch.enqueue("lookup-fixture", order, expires_at=NOW + timedelta(minutes=5))
+    with db.connect() as conn:
+        conn.execute("UPDATE orders SET status = 'claimed' WHERE client_order_id = ?", [str(reference)])
+
+    lookup = demo_lookup.EtoroDemoLookup("fixture-app", "fixture-user", account_id=1234, customer_id=44)
+    stamp = "2026-12-04T12:01:00Z"
+    expected_path = (
+        "/api/v2/trading/info/demo/orders:lookup"
+        if kind == "open" else "/api/v1/trading/info/demo/close-orders/42"
+    )
+    report = {
+        "accountId": 1234, "orderId": 42, "status": {"id": 3},
+        "action": "open", "transaction": "buy", "requestedAmount": 10,
+        "asset": {"instrumentId": 123, "leverage": 1, "side": "long"},
+        "positionExecutions": [{"positionId": 10, "openingData": {
+            "orderId": 42, "executionTime": stamp, "units": 0.1, "avgPrice": 100,
+        }}],
+    } if kind == "open" else {
+        "CID": 44, "orderID": 42, "statusID": 3, "instrumentID": 123,
+        "positions": [{"positionID": 10, "occurred": stamp, "units": 0.1, "rate": 101}],
+    }
+
+    def get(url, *, params, allow_redirects, **_):
+        assert url == "https://public-api.etoro.com" + expected_path
+        assert allow_redirects is False
+        assert params == ({"referenceId": str(reference)} if kind == "open" else None)
+        return SimpleNamespace(status_code=200, content=json.dumps(report).encode())
+
+    monkeypatch.setattr(demo_lookup.requests, "get", get)
+    if kind == "close":
+        assert lookup.inspect(reference) is None  # No broker ID to look up.
+        with db.connect() as conn:
+            conn.execute("UPDATE orders SET broker_order_id = '42' WHERE client_order_id = ?",
+                         [str(reference)])
+    result = lookup.inspect(reference)
+    assert result is not None
+    assert (result.broker_order_id, result.position_id, result.units) == (42, 10, 0.1)
+    if kind == "open":
+        report["status"]["id"] = 5
+    else:
+        report["positions"][0]["units"] = 0.01
+    assert lookup.inspect(reference) is None
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT status FROM orders").fetchall() == [("claimed",)]
+        assert conn.execute("SELECT count(*) FROM fills").fetchone() == (0,)

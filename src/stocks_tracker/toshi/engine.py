@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import json
 import math
-from contextlib import contextmanager
 from datetime import datetime, timedelta
 from uuid import NAMESPACE_URL, uuid5
 
 import pandas as pd
 
-from ..core.db import connect
 from ..core.ids import ulid
 from ..core.timeutils import utcnow
+from .storage import transaction
 
 MODE = "toshi_simulated"
 STRATEGY = "toshi_momentum_v1"
@@ -28,18 +27,6 @@ MAX_BAR_GAP = timedelta(minutes=10)
 ORDER_TTL = timedelta(minutes=10)
 
 
-@contextmanager
-def _transaction():
-    with connect() as db:
-        db.execute("BEGIN")
-        try:
-            yield db
-            db.execute("COMMIT")
-        except BaseException:
-            db.execute("ROLLBACK")
-            raise
-
-
 def get_state(db) -> str:
     row = db.execute("SELECT state FROM bot_state WHERE mode = ?", [MODE]).fetchone()
     return row[0] if row else "DISABLED"
@@ -49,7 +36,7 @@ def set_state(state: str) -> None:
     if state not in {"RUNNING", "DISABLED", "HALTED"}:
         raise ValueError("Estado de Toshi inválido")
     now = utcnow()
-    with _transaction() as db:
+    with transaction() as db:
         db.execute("""
             INSERT INTO bot_state (mode, state, updated_at) VALUES (?, ?, ?)
             ON CONFLICT (mode) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at
@@ -161,7 +148,7 @@ def run_cycle(quotes: pd.DataFrame, *, now: datetime | None = None) -> str:
     """Evalúa un lote y deja una decisión por activo; los fills locales usan otra vela."""
     now = utcnow() if now is None else now
     bars = _fresh_bars(quotes, now)
-    with _transaction() as db:
+    with transaction() as db:
         state = get_state(db)
         if state != "RUNNING":
             return state

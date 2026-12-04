@@ -1,0 +1,10 @@
+{
+  "id": "toshi-demo",
+  "name": "Stocks Tracker Toshi Demo",
+  "description": "Despacha órdenes aprobadas de Stocks Tracker a eToro Demo.",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}

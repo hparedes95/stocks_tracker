@@ -1,0 +1,146 @@
+"""Lectura de evidencia de eToro Demo asociada a un despacho persistido."""
+
+from __future__ import annotations
+
+import json
+from typing import Literal
+from uuid import UUID, uuid4
+
+import requests
+from pydantic import AwareDatetime, BaseModel, Field, ValidationError
+
+from ..core import db
+from .demo_dispatch import MODE, Buy, PositiveID, PositiveNumber, _order
+
+
+class _Status(BaseModel):
+    id: PositiveID
+
+
+class _Execution(BaseModel):
+    orderId: PositiveID
+    executionTime: AwareDatetime
+    units: PositiveNumber
+    avgPrice: PositiveNumber
+
+
+class _OpenedPosition(BaseModel):
+    positionId: PositiveID
+    openingData: _Execution
+
+
+class _Asset(BaseModel):
+    instrumentId: PositiveID
+    leverage: Literal[1]
+    side: Literal["long"]
+
+
+class _OpenReport(BaseModel):
+    accountId: PositiveID
+    orderId: PositiveID
+    referenceId: UUID | None = None
+    status: _Status
+    action: Literal["open"]
+    transaction: Literal["buy"]
+    asset: _Asset
+    requestedAmount: PositiveNumber
+    positionExecutions: list[_OpenedPosition] = Field(max_length=1)
+
+
+class _ClosedPosition(BaseModel):
+    positionID: PositiveID
+    occurred: AwareDatetime
+    units: PositiveNumber
+    rate: PositiveNumber
+
+
+class _CloseReport(BaseModel):
+    CID: PositiveID
+    orderID: PositiveID
+    referenceID: UUID | None = None
+    statusID: PositiveID
+    instrumentID: PositiveID
+    positions: list[_ClosedPosition] = Field(max_length=1)
+
+
+class VerifiedFill(BaseModel):
+    broker_order_id: PositiveID
+    position_id: PositiveID
+    units: PositiveNumber
+    price: PositiveNumber
+    occurred: AwareDatetime
+
+
+class EtoroDemoLookup:
+    def __init__(self, app_key: str, user_key: str, *, account_id: int, customer_id: int):
+        if not app_key.strip() or not user_key.strip() or min(account_id, customer_id) <= 0:
+            raise ValueError("Se requiere la identidad y las credenciales de lectura Demo")
+        self._app_key = app_key
+        self._user_key = user_key
+        self._account_id = account_id
+        self._customer_id = customer_id
+
+    def _get(self, path: str, *, params: dict | None = None) -> bytes | None:
+        try:
+            response = requests.get(
+                "https://public-api.etoro.com" + path,
+                params=params,
+                headers={"x-api-key": self._app_key, "x-user-key": self._user_key,
+                         "x-request-id": str(uuid4())},
+                timeout=(3, 10),
+                allow_redirects=False,
+            )
+        except requests.RequestException:
+            return None
+        return response.content if response.status_code == 200 else None
+
+    def inspect(self, reference: UUID) -> VerifiedFill | None:
+        """Obtiene evidencia identificable de un fill completo, sin modificar la cola."""
+        with db.connect(read_only=True) as conn:
+            row = conn.execute("""
+                SELECT raw, broker_order_id FROM orders WHERE client_order_id = ? AND mode = ?
+                  AND status IN ('claimed', 'acknowledged')
+            """, [str(reference), MODE]).fetchone()
+        if row is None:
+            return None
+        order = _order.validate_python(json.loads(row[0])["order"])
+        known_id = int(row[1]) if row[1] else None
+        try:
+            if isinstance(order, Buy):
+                raw = self._get("/api/v2/trading/info/demo/orders:lookup",
+                                params={"referenceId": str(reference)})
+                if raw is None:
+                    return None
+                open_report = _OpenReport.model_validate_json(raw)
+                if (open_report.status.id != 3 or open_report.accountId != self._account_id
+                        or open_report.asset.instrumentId != order.instrument_id
+                        or open_report.requestedAmount != order.usd
+                        or open_report.referenceId not in (None, reference)
+                        or known_id not in (None, open_report.orderId)
+                        or len(open_report.positionExecutions) != 1):
+                    return None
+                position, = open_report.positionExecutions
+                fill = position.openingData
+                if fill.orderId != open_report.orderId:
+                    return None
+                return VerifiedFill(broker_order_id=open_report.orderId,
+                                    position_id=position.positionId, units=fill.units,
+                                    price=fill.avgPrice, occurred=fill.executionTime)
+            if known_id is None:
+                return None
+            raw = self._get(f"/api/v1/trading/info/demo/close-orders/{known_id}")
+            if raw is None:
+                return None
+            close_report = _CloseReport.model_validate_json(raw)
+            if (close_report.statusID != 3 or close_report.CID != self._customer_id
+                    or close_report.instrumentID != order.instrument_id
+                    or close_report.orderID != known_id or close_report.referenceID not in (None, reference)
+                    or len(close_report.positions) != 1):
+                return None
+            closed, = close_report.positions
+            if closed.positionID != order.position_id or closed.units != order.units:
+                return None
+            return VerifiedFill(broker_order_id=known_id, position_id=closed.positionID,
+                                units=closed.units, price=closed.rate, occurred=closed.occurred)
+        except ValidationError:
+            return None
