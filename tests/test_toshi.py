@@ -91,11 +91,18 @@ def test_pending_order_expires_without_a_fresh_following_bar(warehouse):
 
 
 def test_dashboard_emergency_stop_cancels_queue_and_survives_restart(warehouse):
-    engine.set_state("RUNNING")
-    cycle(0, 100)
-    cycle(5, 110)
     page = AppTest.from_file(str(project_root() / "src/stocks_tracker/app/pages/16_toshi.py")).run()
     assert not page.exception
+    assert any("Aún no hay ciclos registrados" in caption.value for caption in page.caption)
+    next(button for button in page.button if button.label == "Activar simulación").click().run()
+    assert not page.exception
+    assert next(metric for metric in page.metric if metric.label == "Estado").value == "Habilitado"
+    cycle(0, 100)
+    cycle(5, 110)
+    page.run()
+    assert not page.exception
+    assert any("Ciclos registrados · 2" in caption.value for caption in page.caption)
+    assert page.dataframe[2].value["Decisión"].tolist().count("HOLD") == 3
     next(button for button in page.button if button.label == "Parada de emergencia").click().run()
     assert not page.exception
     assert next(metric for metric in page.metric if metric.label == "Estado").value == "Parada de emergencia"

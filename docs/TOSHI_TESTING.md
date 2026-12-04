@@ -18,6 +18,8 @@ node --test integrations/openclaw-toshi/index.test.mjs
 
 Las pruebas del despacho comprueban que DuckDB guarda el reclamo antes de llamar al Gateway, que una desconexión o referencia distinta mantiene el envío pendiente y que un acuse nunca crea un fill. Las cinco pruebas del complemento Node simulan el bróker y prueban apertura, cierre, límites, autenticación y ausencia de reintentos. Las pruebas del lector verifican la vinculación de la ejecución y conservan el estado cuando falta evidencia o la ejecución es parcial.
 
+La prueba del panel activa la simulación desde Streamlit, ejecuta dos ciclos con velas sintéticas separadas por cinco minutos y comprueba el historial de decisiones en DuckDB. Después pulsa la parada de emergencia y verifica que la orden simulada pendiente pasa a cancelada y que los ciclos posteriores permanecen bloqueados.
+
 ## Pendiente en Demo
 
 - Verificar identidad y permiso de la cuenta Demo y contrato del ejecutor OpenClaw.

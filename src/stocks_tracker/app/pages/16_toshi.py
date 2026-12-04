@@ -41,6 +41,10 @@ try:
                    reason_code AS Motivo
             FROM decision_log WHERE mode = ? ORDER BY logged_at DESC, ticker LIMIT 50
         """, [MODE]).df()
+        cycle_count, last_cycle = db.execute("""
+            SELECT count(DISTINCT run_id), max(logged_at)
+            FROM decision_log WHERE mode = ?
+        """, [MODE]).fetchone()
 except AlmacenOcupado:
     st.warning("Otra tarea está usando la base de datos. Recarga la página para volver a intentar.")
     st.stop()
@@ -52,6 +56,10 @@ status.metric("Estado", labels[state])
 balance.metric("Efectivo simulado", f"{cash:,.2f} USD")
 equity = cash + (positions["Unidades"] * positions["Último precio"]).sum()
 performance.metric("Rentabilidad simulada", f"{equity / INITIAL_CASH - 1:+.2%}")
+if last_cycle is None:
+    st.caption("Aún no hay ciclos registrados. El programador ejecuta los ciclos con la simulación habilitada.")
+else:
+    st.caption(f"Ciclos registrados · {cycle_count} · Último ciclo {last_cycle:%Y-%m-%d %H:%M:%S} UTC")
 st.caption("Valoración al último precio observado, con comisiones simuladas ya contabilizadas.")
 st.caption("La parada cancela órdenes simuladas pendientes y conserva las posiciones abiertas.")
 
