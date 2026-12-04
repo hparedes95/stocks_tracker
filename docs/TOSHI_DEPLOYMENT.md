@@ -14,6 +14,8 @@ Cada invocación termina al completar el ciclo. Usa la configuración y el DuckD
 
 El temporizador ejecuta Stocks Tracker cada cinco minutos y el complemento del Gateway de OpenClaw solo envía órdenes aprobadas a eToro Demo. Telegram y Codex pueden seguir conectados al OpenClaw existente.
 
+Si el VPS ejecuta una rama local o tiene cambios propios, registrar su revisión y el estado del árbol de trabajo antes de actualizar. Comparar desde el VPS ese historial con la rama del PR. Preparar una copia de revisión fuera de la ruta activa y probar allí la migración con un DuckDB de desarrollo aislado. Si divergen las ramas, revisar los cambios del VPS antes de decidir cómo integrarlos. La ruta de instalación de las unidades systemd debe apuntar al checkout aprobado tras esa revisión.
+
 1. Revisar e integrar el PR. Confirmar que no hay otro ejecutor automático enviando órdenes en la misma cuenta virtual. Pausar su temporizador tras revisar sus órdenes pendientes y conservar su diario y el marcador `STOP`. Este módulo espera una cuenta Demo dedicada, con la cartera vacía para la primera activación y sin órdenes de entrada o de salida pendientes.
 2. Actualizar la instalación actual de Stocks Tracker. Ejecutar su migración de DuckDB con `.venv/bin/python -m stocks_tracker.core.db --migrate`. La migración añade las tablas de observaciones para simulación y Demo dentro de la base existente.
 3. Instalar el complemento en la instancia existente con `openclaw plugins install "$HOME/stocks_tracker/integrations/openclaw-toshi"`, adaptando la ruta a la instalación. La versión instalada debe admitir `registerHttpRoute`. Mantener el Gateway en loopback o con HTTPS autorizado. [Instalación de complementos de OpenClaw](https://docs.openclaw.ai/cli/plugins/install)
