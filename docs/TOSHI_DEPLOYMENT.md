@@ -25,7 +25,8 @@ Si el VPS ejecuta una rama local o tiene cambios propios, registrar su revisión
 | --- | --- | --- |
 | `TOSHI_DEMO_GATEWAY_SECRET` | Gateway y temporizador | Secreto dedicado de la ruta del complemento |
 | `TOSHI_ETORO_APP_KEY`, `TOSHI_ETORO_USER_KEY` | Gateway y temporizador | Credenciales de la cuenta virtual eToro |
-| `TOSHI_DEMO_GATEWAY_ENABLED=1` | Gateway | Habilita la ruta autenticada. El estado del motor requiere activación aparte |
+| `TOSHI_DEMO_GATEWAY_ENABLED=1` | Gateway | Habilita la comprobación autenticada de la ruta |
+| `TOSHI_DEMO_GATEWAY_WRITE_ENABLED=1` | Gateway | Autoriza el POST Demo. Mantener sin definir o en `0` durante las comprobaciones |
 | `TOSHI_DEMO_INSTRUMENTS` | Gateway | Mapa JSON de ID eToro a modo de liquidación aprobado a x1 |
 | `TOSHI_DEMO_MAX_USD` | Gateway | Nominal máximo por compra aprobado por el operador |
 | `TOSHI_DEMO_POLICY` | Temporizador | Ruta absoluta al JSON privado |
@@ -65,9 +66,9 @@ systemd-run --user --wait --collect --pipe \
 
 `--check` comprueba la ruta autenticada de OpenClaw, el tope, los instrumentos y las lecturas eToro con cotizaciones recientes. Realiza únicamente solicitudes GET. La comprobación no acredita una ejecución de órdenes.
 
-Para comprobar solo la ruta del complemento antes de completar la política, usar `--check-gateway` en el mismo comando. Para esa prueba Stocks Tracker necesita el secreto dedicado del Gateway y su URL si difiere del valor local por defecto. El Gateway debe tener sus propias credenciales y límites configurados. Ambas comprobaciones omiten los valores privados del diagnóstico y no abren DuckDB.
+Para comprobar solo la ruta del complemento antes de completar la política, usar `--check-gateway` en el mismo comando. Para esa prueba Stocks Tracker necesita el secreto dedicado del Gateway y su URL si difiere del valor local por defecto. El Gateway debe tener sus propias credenciales y límites configurados. Ambas comprobaciones omiten los valores privados del diagnóstico y no abren DuckDB. Con la escritura desactivada, el complemento rechaza los POST antes de contactar con eToro.
 
-Tras revisar la configuración y autorizar la primera ejecución Demo, repetir el comando anterior con `--enable`. Copiar las unidades de `deploy/systemd/` a las unidades de usuario, recargar y habilitar el temporizador:
+Tras revisar la configuración y autorizar el envío Demo, establecer `TOSHI_DEMO_GATEWAY_WRITE_ENABLED=1` en el Gateway. Repetir el comando anterior con `--enable`, que comprueba también el permiso de envío. Copiar las unidades de `deploy/systemd/` a las unidades de usuario, recargar y habilitar el temporizador:
 
 ```bash
 systemctl --user daemon-reload

@@ -94,6 +94,7 @@ export function demoHandler(env = process.env, http = fetch) {
     if (!matchingSecret(req.headers.authorization, env.TOSHI_DEMO_GATEWAY_SECRET)) {
       return send(res, 401, { error: "unauthorized" });
     }
+    const writeEnabled = env.TOSHI_DEMO_GATEWAY_WRITE_ENABLED === "1";
     if (req.method === "GET") {
       try {
         const instruments = JSON.parse(env.TOSHI_DEMO_INSTRUMENTS ?? "{}");
@@ -103,11 +104,14 @@ export function demoHandler(env = process.env, http = fetch) {
         if (!positive(maxUsd) || !Object.keys(instruments).length) {
           return send(res, 503, { error: "policy_unavailable" });
         }
-        return send(res, 200, { account: "demo", binding, instruments, max_usd: maxUsd });
+        return send(res, 200, {
+          account: "demo", binding, instruments, max_usd: maxUsd, write_enabled: writeEnabled,
+        });
       } catch {
         return send(res, 503, { error: "policy_unavailable" });
       }
     }
+    if (!writeEnabled) return send(res, 403, { error: "write_disabled" });
     let order, request;
     try {
       order = await readOrder(req);

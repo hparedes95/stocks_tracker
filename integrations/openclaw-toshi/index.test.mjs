@@ -7,6 +7,7 @@ import plugin, { demoHandler } from "./index.mjs";
 
 const environment = {
   TOSHI_DEMO_GATEWAY_ENABLED: "1",
+  TOSHI_DEMO_GATEWAY_WRITE_ENABLED: "1",
   TOSHI_DEMO_GATEWAY_SECRET: "test-secret",
   TOSHI_ETORO_APP_KEY: "test-app",
   TOSHI_ETORO_USER_KEY: "test-user",
@@ -58,9 +59,21 @@ test("authenticated readiness advertises limits and a credential binding without
   assert.equal(reply.status, 200);
   assert.equal(reply.body.account, "demo");
   assert.equal(reply.body.max_usd, 25);
+  assert.equal(reply.body.write_enabled, true);
   assert.deepEqual(reply.body.instruments, { 101: "real" });
   assert.match(reply.body.binding, /^[a-f0-9]{64}$/);
   assert.equal((await invoke(transport, null, environment, "Bearer wrong", "GET")).status, 401);
+});
+
+test("the read-only gateway responds to GET and rejects POST before contacting eToro", async () => {
+  const { TOSHI_DEMO_GATEWAY_WRITE_ENABLED, ...readOnly } = environment;
+  const transport = () => { throw new Error("unexpected network operation"); };
+  const reply = await invoke(transport, null, readOnly, "Bearer test-secret", "GET");
+  assert.equal(reply.status, 200);
+  assert.equal(reply.body.write_enabled, false);
+  assert.deepEqual(await invoke(transport, purchase(), readOnly), {
+    status: 403, body: { error: "write_disabled" },
+  });
 });
 
 test("buy applies the Demo-only path and returns an acknowledgement", async () => {

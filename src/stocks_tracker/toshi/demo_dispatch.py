@@ -84,11 +84,11 @@ class OpenClawDemo:
         return getattr(requests, method)(self._url, **options)
 
     def ready(self, binding: str, instrument_ids: set[int], usd: float) -> bool:
-        return self.readiness_problem(binding, instrument_ids, usd) is None
+        return self.readiness_problem(binding, instrument_ids, usd, require_write=True) is None
 
     def readiness_problem(
         self, binding: str | None = None, instrument_ids: set[int] | None = None,
-        usd: float | None = None,
+        usd: float | None = None, *, require_write: bool = False,
     ) -> str | None:
         try:
             response = self._request("get")
@@ -97,6 +97,11 @@ class OpenClawDemo:
             data = response.json()
             if data["account"] != "demo":
                 return "OpenClaw no informó cuenta Demo"
+            write_enabled = data.get("write_enabled")
+            if not isinstance(write_enabled, bool):
+                return "OpenClaw no informó el permiso de envío del complemento Demo"
+            if require_write and not write_enabled:
+                return "el Gateway Demo está en modo de solo lectura"
             if binding is not None and data["binding"] != binding:
                 return "las credenciales de Stocks Tracker y OpenClaw no coinciden"
             maximum = data["max_usd"]
