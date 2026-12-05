@@ -30,6 +30,10 @@ Las pruebas con presupuestos brutos omitidos verifican una compra después de m�
 
 Las pruebas de nominal dinámico verifican el tope derivado de la política, el ajuste por efectivo y margen de pérdidas, el redondeo hacia abajo y la abstención cuando el importe posible queda por debajo del mínimo. Una prueba verifica que el importe calculado llega a la intención BUY.
 
+Las pruebas de base sobre saldo comparan dos patrimonios Demo y verifican el ajuste proporcional. También comprueban que una caída del saldo entre la decisión y el despacho produce un rechazo del Gateway sin enviar la orden, y que ese rechazo queda conciliado localmente.
+
+En Codex Cloud pasaron 86 pruebas de Toshi, paneles y secretos del repositorio, y las 8 pruebas del complemento. `--print-gateway-cap` se verificó con una política temporal de ejemplo que imprimió solo el porcentaje de riesgo y las reservas, sin consultar eToro.
+
 ## Comparación exploratoria con precios intradía
 
 Se evaluaron 8.466 velas de cinco minutos comunes a BTC y ETH de Yahoo Finance entre el 6 de noviembre y el 5 de diciembre de 2026. La señal usó velas cerradas y el envío hipotético se valoró con la apertura de la siguiente vela. Se compararon umbrales de impulso del 0,3 %, 0,5 % y 0,8 %, y costes hipotéticos de ida y vuelta de 20, 50 y 100 puntos básicos. El tramo final del 30 % terminó en pérdida para las nueve combinaciones. Con un impulso del 0,5 % y coste de 20 puntos básicos, el resultado fue −3,03 USD con 58 cierres simulados y nominal de 10 USD por compra. El estudio supuso costes fijos y ejecución según OHLC. Quedan por medir los diferenciales, comisiones y ejecuciones reales de Demo.

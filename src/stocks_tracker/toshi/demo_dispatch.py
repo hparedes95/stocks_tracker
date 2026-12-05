@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import requests
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from ..core import db
 from ..core.timeutils import utcnow
@@ -64,6 +64,10 @@ class DispatchUncertain(RuntimeError):
     """El estado del envío requiere consulta independiente al bróker."""
 
 
+class DispatchRefused(RuntimeError):
+    """El Gateway verificó que la orden no llegó a enviarse."""
+
+
 class OpenClawDemo:
     def __init__(self, base_url: str, bearer: str):
         parts = urlsplit(base_url)
@@ -89,6 +93,8 @@ class OpenClawDemo:
     def readiness_problem(
         self, binding: str | None = None, instrument_ids: set[int] | None = None,
         usd: float | None = None, *, require_write: bool = False,
+        account_risk_pct: float | None = None, cost_reserve_usd: float | None = None,
+        cost_reserve_pct: float | None = None,
     ) -> str | None:
         try:
             response = self._request("get")
@@ -105,7 +111,14 @@ class OpenClawDemo:
             if binding is not None and data["binding"] != binding:
                 return "las credenciales de Stocks Tracker y OpenClaw no coinciden"
             maximum = data["max_usd"]
-            if maximum is not None or usd is not None or write_enabled:
+            if account_risk_pct is not None:
+                if maximum is not None:
+                    return "el Gateway tiene un tope fijo incompatible con la política de saldo Demo"
+                if (data.get("max_risk_pct") != account_risk_pct
+                        or data.get("cost_reserve_usd") != cost_reserve_usd
+                        or data.get("cost_reserve_pct") != cost_reserve_pct):
+                    return "el porcentaje o la reserva del Gateway no coinciden con la política de saldo Demo"
+            elif maximum is not None or usd is not None or (write_enabled and data.get("max_risk_pct") is None):
                 if type(maximum) not in (int, float) or not math.isfinite(maximum) or maximum <= 0:
                     return "OpenClaw no informó un tope Demo válido"
             if usd is not None and maximum < usd:
@@ -133,10 +146,14 @@ class OpenClawDemo:
                     **order.model_dump(),
                 },
             )
+            if response.status_code == 409 and isinstance(order, Buy) and json.loads(response.content) == {
+                "account": "demo", "reference_id": str(reference), "error": "account_risk_rejected",
+            }:
+                raise DispatchRefused("El Gateway bloqueó la compra antes de enviarla")
             if response.status_code not in {200, 202}:
                 raise DispatchUncertain("Respuesta no concluyente del Gateway")
             receipt = Acknowledgement.model_validate_json(response.content)
-        except (requests.RequestException, ValidationError):
+        except (requests.RequestException, ValueError):
             raise DispatchUncertain("Acuse no verificable") from None
         if receipt.reference_id != reference:
             raise DispatchUncertain("Referencia distinta a la orden")
@@ -224,6 +241,13 @@ def dispatch(reference: UUID, gateway: OpenClawDemo, *, stop_file=None) -> str:
         return "stopped"
     try:
         receipt = gateway.submit(order, reference, expires_at=expires_at)
+    except DispatchRefused:
+        with db.connect() as conn:
+            conn.execute("""
+                UPDATE orders SET status = 'cancelled', updated_at = ?, reject_reason = 'account_risk'
+                WHERE mode = ? AND client_order_id = ? AND status = 'claimed'
+            """, [utcnow(), MODE, str(reference)])
+        return "gateway_risk_block"
     except DispatchUncertain:
         return "uncertain"
     with db.connect() as conn:

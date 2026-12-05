@@ -9,10 +9,18 @@ import os
 from datetime import timedelta
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from ..core import db
 from ..core.ids import ulid
@@ -40,10 +48,6 @@ STRATEGY = "toshi_demo_momentum_after_spread_v2"
 CENT = Decimal("0.01")
 
 
-def _round_nominal(gross: float, cost: float) -> float:
-    return float((Decimal(str(gross)) - Decimal(str(cost))).quantize(CENT, rounding=ROUND_DOWN))
-
-
 class ConfigurationError(ValueError):
     """Error de configuración apto para informar sin revelar su contenido."""
 
@@ -57,14 +61,23 @@ class Policy(BaseModel):
     order_usd: PositiveNumber | None = None
     min_order_usd: PositiveNumber | None = None
     cost_reserve_usd: PositiveNumber
+    cost_reserve_pct: Annotated[float, Field(ge=0, lt=100, strict=True, allow_inf_nan=False)] = 0.0
     daily_budget_usd: PositiveNumber | None = None
     total_budget_usd: PositiveNumber | None = None
-    experimental_capital_usd: PositiveNumber
+    capital_basis: Literal["fixed", "demo_equity"] = "fixed"
+    experimental_capital_usd: PositiveNumber | None = Field(default=None, validate_default=True)
     max_position_pct: Annotated[float, Field(gt=0, le=100, strict=True, allow_inf_nan=False)]
     max_risk_per_trade_pct: Annotated[float, Field(gt=0, le=100, strict=True, allow_inf_nan=False)]
     max_daily_loss_pct: Annotated[float, Field(gt=0, lt=100, strict=True, allow_inf_nan=False)]
     max_drawdown_pct: Annotated[float, Field(gt=0, lt=100, strict=True, allow_inf_nan=False)]
     stop_file: Path
+
+    @field_validator("experimental_capital_usd")
+    @classmethod
+    def require_fixed_capital(cls, capital: float | None, info: ValidationInfo) -> float | None:
+        if info.data.get("capital_basis") == "fixed" and capital is None:
+            raise ValueError("Se requiere el capital aprobado para la base fija")
+        return capital
 
     @model_validator(mode="after")
     def check_limits(self) -> Policy:
@@ -82,12 +95,17 @@ class Policy(BaseModel):
             raise ValueError("El presupuesto bruto diario no puede superar al total")
         if not self.stop_file.is_absolute() or not self.stop_file.parent.is_dir():
             raise ValueError("STOP debe apuntar a un directorio existente del operador")
-        if self.gateway_cap_usd < self.minimum_nominal:
-            raise ValueError("El importe mínimo y su reserva exceden la política de riesgo")
+        if self.capital_basis == "fixed":
+            if self.gateway_cap_usd < self.minimum_nominal:
+                raise ValueError("El importe mínimo y su reserva exceden la política de riesgo")
+        elif self.experimental_capital_usd is not None or self.order_usd is not None:
+            raise ValueError("La base de saldo Demo usa el patrimonio del bróker y un nominal dinámico")
         return self
 
     @property
     def journal_binding(self) -> str:
+        if self.capital_basis == "demo_equity":
+            return f"etoro_demo:{self.account_id}:{self.customer_id}:capital=demo_equity"
         return f"etoro_demo:{self.account_id}:{self.customer_id}:capital={self.experimental_capital_usd}"
 
     @property
@@ -102,28 +120,40 @@ class Policy(BaseModel):
 
     @property
     def reserve(self) -> float:
-        return self.minimum_nominal + self.cost_reserve_usd
+        return self.minimum_nominal + self.order_cost_reserve(self.minimum_nominal)
+
+    def order_cost_reserve(self, nominal: float) -> float:
+        return self.cost_reserve_usd + nominal * self.cost_reserve_pct / 100
+
+    def nominal_from_limit(self, gross: float) -> float:
+        available = Decimal(str(gross)) - Decimal(str(self.cost_reserve_usd))
+        factor = 1 + Decimal(str(self.cost_reserve_pct)) / 100
+        return float((available / factor).quantize(CENT, rounding=ROUND_DOWN))
 
     @property
     def minimum_nominal(self) -> float:
         return self.order_usd if self.order_usd is not None else self.min_order_usd
 
     def position_cap(self, broker_equity: float) -> float:
-        capital = min(self.experimental_capital_usd, broker_equity)
+        capital = (broker_equity if self.experimental_capital_usd is None
+                   else min(self.experimental_capital_usd, broker_equity))
         return capital * self.max_position_pct / 100
 
-    @property
-    def trade_risk_cap(self) -> float:
+    def trade_risk_cap(self, broker_equity: float) -> float:
         # La reserva cubre el nominal íntegro de una compra x1 y sus costes.
-        return self.experimental_capital_usd * self.max_risk_per_trade_pct / 100
+        capital = broker_equity if self.experimental_capital_usd is None else self.experimental_capital_usd
+        return capital * self.max_risk_per_trade_pct / 100
 
     @property
-    def gateway_cap_usd(self) -> float:
+    def gateway_cap_usd(self) -> float | None:
+        if self.capital_basis == "demo_equity":
+            return None
         if self.order_usd is not None:
             return self.order_usd
-        gross = min(self.position_cap(self.experimental_capital_usd), self.trade_risk_cap,
+        gross = min(self.position_cap(self.experimental_capital_usd),
+                    self.trade_risk_cap(self.experimental_capital_usd),
                     self.experimental_capital_usd * self.max_daily_loss_pct / 100)
-        return _round_nominal(gross, self.cost_reserve_usd)
+        return self.nominal_from_limit(gross)
 
 
 def set_state(state: str, *, policy: Policy | None = None) -> None:
@@ -171,11 +201,18 @@ class DemoCycle:
         self.provider = provider if provider is not None else YFinanceProvider()
         self.ids = set(policy.instruments.values())
 
+    def _gateway_problem(self, *, require_write: bool) -> str | None:
+        account_mode = self.policy.capital_basis == "demo_equity"
+        return self.gateway.readiness_problem(
+            self.binding, self.ids, self.policy.gateway_cap_usd, require_write=require_write,
+            account_risk_pct=self.policy.max_risk_per_trade_pct if account_mode else None,
+            cost_reserve_usd=self.policy.cost_reserve_usd if account_mode else None,
+            cost_reserve_pct=self.policy.cost_reserve_pct if account_mode else None,
+        )
+
     def preflight_problem(self, *, require_write: bool = False) -> str | None:
         """Comprueba conexiones Demo con consultas de lectura."""
-        gateway_problem = self.gateway.readiness_problem(
-            self.binding, self.ids, self.policy.gateway_cap_usd, require_write=require_write,
-        )
+        gateway_problem = self._gateway_problem(require_write=require_write)
         if gateway_problem is not None:
             return gateway_problem
         portfolio = self.broker.portfolio()
@@ -186,7 +223,7 @@ class DemoCycle:
             return "eToro Demo no devolvió un patrimonio utilizable para los límites de pérdida"
         if self.policy.reserve > self.policy.position_cap(equity):
             return "la orden y su reserva superan el límite por posición"
-        if self.policy.reserve > self.policy.trade_risk_cap:
+        if self.policy.reserve > self.policy.trade_risk_cap(equity):
             return "la orden y su reserva superan el riesgo por operación"
         quotes = self.broker.quotes(self.ids)
         now = utcnow()
@@ -211,7 +248,7 @@ class DemoCycle:
             return "reconciled" if all(reconciled) else "awaiting_reconciliation"
         if state[0] != "RUNNING" or self.policy.stopped:
             return "stopped"
-        if not self.gateway.ready(self.binding, self.ids, self.policy.gateway_cap_usd):
+        if self._gateway_problem(require_write=True) is not None:
             return "gateway_unavailable"
 
         try:
@@ -230,7 +267,8 @@ class DemoCycle:
         ticker, stamp, order = candidate
         reference = enqueue(f"{STRATEGY}:{ticker}:{stamp.isoformat()}:{order.action}", order,
                             expires_at=min(now + ORDER_LIFETIME, stamp + MAX_BAR_AGE), ticker=ticker,
-                            cost_reserve_usd=self.policy.cost_reserve_usd if isinstance(order, Buy) else None)
+                            cost_reserve_usd=self.policy.order_cost_reserve(order.usd)
+                            if isinstance(order, Buy) else None)
         return dispatch(reference, self.gateway, stop_file=self.policy.stop_file)
 
     def _evaluate(self, quotes, portfolio: Portfolio, market, now):
@@ -354,10 +392,19 @@ class DemoCycle:
             SELECT equity FROM portfolio_snapshots WHERE mode = ?
             ORDER BY snapshot_at LIMIT 1
         """, [MODE]).fetchone()
-        capital = self.policy.experimental_capital_usd
         anchor = first[0] if first else broker_equity
-        project_equity = capital + (broker_equity - anchor)
-        peak = max(peak if peak is not None else capital, project_equity)
+        capital = self.policy.experimental_capital_usd
+        if capital is None:
+            project_equity = broker_equity
+            daily_capital = max(0, baseline)
+            initial_equity = anchor
+        else:
+            project_equity = capital + (broker_equity - anchor)
+            daily_capital = capital
+            initial_equity = capital
+        peak = max(peak if peak is not None else initial_equity, project_equity)
+        if peak <= 0:
+            return "equity_unavailable", 0.0, 0.0
         drawdown = (peak - project_equity) / peak * 100
         day_loss, = conn.execute("""
             WITH observations AS (
@@ -371,7 +418,7 @@ class DemoCycle:
             )
             SELECT sum(greatest(previous - equity, 0)) FROM moves
         """, [MODE, now, now, now, broker_equity, baseline]).fetchone()
-        daily_cap = capital * self.policy.max_daily_loss_pct / 100
+        daily_cap = daily_capital * self.policy.max_daily_loss_pct / 100
         drawdown_floor = peak * (1 - self.policy.max_drawdown_pct / 100)
         rule = None
         if previous_rule == "drawdown_limit" or drawdown >= self.policy.max_drawdown_pct:
@@ -390,7 +437,8 @@ class DemoCycle:
         """, [now, MODE, STRATEGY, portfolio.credit, broker_equity, len(portfolio.positions),
               peak, drawdown, broker_equity - baseline, broker_equity - anchor])
         open_exposure = max(0, broker_equity - portfolio.credit)
-        open_reserve = open_exposure + len(portfolio.positions) * self.policy.cost_reserve_usd
+        open_reserve = (open_exposure * (1 + self.policy.cost_reserve_pct / 100)
+                        + len(portfolio.positions) * self.policy.cost_reserve_usd)
         return rule, daily_cap - day_loss - open_reserve, project_equity - drawdown_floor - open_reserve
 
     def _size_buy(
@@ -400,18 +448,24 @@ class DemoCycle:
             return None, "daily_loss_headroom"
         if drawdown_room <= self.policy.reserve:
             return None, "drawdown_headroom"
-        position_cap = self.policy.position_cap(portfolio.equity)
+        equity = portfolio.equity
+        if equity is None:
+            return None, "equity_unavailable"
+        position_cap = self.policy.position_cap(equity)
         if position_cap < self.policy.reserve:
             return None, "position_limit"
-        if self.policy.trade_risk_cap < self.policy.reserve:
+        trade_risk = self.policy.trade_risk_cap(equity)
+        if trade_risk < self.policy.reserve:
             return None, "trade_risk_limit"
         if min(gross_budget, portfolio.credit) < self.policy.reserve:
             return None, "admission_limit"
         if self.policy.order_usd is not None:
             return self.policy.order_usd, None
         gross = min(daily_room, drawdown_room - float(CENT), position_cap,
-                    self.policy.trade_risk_cap, gross_budget, portfolio.credit)
-        nominal = min(self.policy.gateway_cap_usd, _round_nominal(gross, self.policy.cost_reserve_usd))
+                    trade_risk, gross_budget, portfolio.credit)
+        nominal = self.policy.nominal_from_limit(gross)
+        if self.policy.gateway_cap_usd is not None:
+            nominal = min(self.policy.gateway_cap_usd, nominal)
         if nominal < self.policy.minimum_nominal:
             return None, "below_broker_minimum"
         return nominal, None
@@ -429,11 +483,12 @@ class DemoCycle:
             FROM (
                 SELECT submitted_at,
                     (raw::JSON->'order'->>'usd')::DOUBLE
-                        + coalesce((raw::JSON->>'cost_reserve_usd')::DOUBLE, ?) AS reserved
+                        + coalesce((raw::JSON->>'cost_reserve_usd')::DOUBLE,
+                            ? + (raw::JSON->'order'->>'usd')::DOUBLE * ? / 100) AS reserved
                 FROM orders WHERE mode = ? AND side = 'buy' AND submitted_at IS NOT NULL
                   AND status <> 'cancelled'
             )
-        """, [now, self.policy.cost_reserve_usd, MODE]).fetchone()
+        """, [now, self.policy.cost_reserve_usd, self.policy.cost_reserve_pct, MODE]).fetchone()
         return min(daily - day if daily is not None else float("inf"),
                    cumulative - total if cumulative is not None else float("inf"))
 

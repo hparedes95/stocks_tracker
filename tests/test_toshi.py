@@ -703,3 +703,44 @@ def test_dynamic_demo_size_uses_remaining_risk_without_a_fixed_order_amount(
     cycle = demo_cycle.DemoCycle(policy, None, None, binding="fixture")
     assert policy.gateway_cap_usd == 119
     assert cycle._size_buy(portfolio, daily_room, drawdown_room, budget) == expected
+
+
+@pytest.mark.parametrize(("balance", "expected"), [(80_000, 1551.45), (20_000, 386.4)])
+def test_demo_equity_mode_resizes_when_the_broker_balance_changes(warehouse, tmp_path, balance, expected):
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202},
+        capital_basis="demo_equity", min_order_usd=10, cost_reserve_usd=2, cost_reserve_pct=3,
+        max_position_pct=12, max_risk_per_trade_pct=2, max_daily_loss_pct=4, max_drawdown_pct=20,
+        stop_file=tmp_path / "STOP",
+    )
+    assert policy.gateway_cap_usd is None
+    demo_cycle.set_state("RUNNING", policy=policy)
+    portfolio = demo_market.Portfolio(credit=balance, positions=[], orders=[], ordersForOpen=[], ordersForClose=[])
+    cycle = demo_cycle.DemoCycle(policy, None, None, binding="fixture")
+    with demo_cycle.transaction() as conn:
+        rule, daily_room, drawdown_room = cycle._loss_room(conn, portfolio, NOW)
+    assert rule is None
+    assert daily_room == balance * 0.04
+    assert drawdown_room == balance * 0.2
+    assert cycle._size_buy(portfolio, daily_room, drawdown_room, float("inf")) == (expected, None)
+
+
+def test_confirmed_gateway_risk_block_is_not_an_uncertain_dispatch(warehouse, monkeypatch):
+    monkeypatch.setattr(demo_dispatch, "utcnow", lambda: NOW)
+    gateway = demo_dispatch.OpenClawDemo("https://gateway.example", "fixture")
+    order = demo_dispatch.Buy(instrument_id=123, usd=10, stop_loss=95, take_profit=105)
+    reference = demo_dispatch.enqueue("blocked-risk", order, expires_at=NOW + timedelta(minutes=5))
+    with db.connect() as conn:
+        conn.execute("INSERT INTO bot_state (mode, state) VALUES (?, 'RUNNING')", [demo_dispatch.MODE])
+
+    def send(*_args, **_kwargs):
+        data = {"account": "demo", "reference_id": str(reference), "error": "account_risk_rejected"}
+        return SimpleNamespace(status_code=409, content=json.dumps(data).encode())
+
+    monkeypatch.setattr(requests, "post", send)
+    assert demo_dispatch.dispatch(reference, gateway) == "gateway_risk_block"
+    assert demo_dispatch.dispatch(reference, gateway) == "not_queued"
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT status, reject_reason FROM orders").fetchall() == [
+            ("cancelled", "account_risk"),
+        ]

@@ -49,7 +49,7 @@ def main() -> int:
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--check", action="store_true", help="comprueba las conexiones sin enviar órdenes")
     group.add_argument("--check-gateway", action="store_true", help="comprueba solo la ruta Demo de OpenClaw")
-    group.add_argument("--print-gateway-cap", action="store_true", help="muestra el tope por orden derivado de la política")
+    group.add_argument("--print-gateway-cap", action="store_true", help="muestra los límites del Gateway según la política")
     group.add_argument("--enable", action="store_true", help="habilita eToro Demo")
     group.add_argument("--halt", action="store_true", help="para el despacho y conserva la conciliación")
     group.add_argument("--disable", action="store_true", help="deshabilita nuevos envíos")
@@ -59,7 +59,13 @@ def main() -> int:
         return 0
     try:
         if args.print_gateway_cap:
-            print(f"TOSHI_DEMO_MAX_USD={configured_policy().gateway_cap_usd:.2f}")
+            policy = configured_policy()
+            if policy.gateway_cap_usd is None:
+                print(f"TOSHI_DEMO_GATEWAY_MAX_RISK_PCT={policy.max_risk_per_trade_pct}")
+                print(f"TOSHI_DEMO_GATEWAY_COST_RESERVE_USD={policy.cost_reserve_usd}")
+                print(f"TOSHI_DEMO_GATEWAY_COST_RESERVE_PCT={policy.cost_reserve_pct}")
+            else:
+                print(f"TOSHI_DEMO_MAX_USD={policy.gateway_cap_usd:.2f}")
             return 0
         if args.check:
             return _report_check(configured_cycle().preflight_problem(), "conexiones de lectura verificadas")

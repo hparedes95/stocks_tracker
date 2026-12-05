@@ -97,6 +97,43 @@ test("buy applies the Demo-only path and returns an acknowledgement", async () =
   } });
 });
 
+test("account risk sizes against fresh broker equity and rejects before any POST", async () => {
+  const { TOSHI_DEMO_MAX_USD, ...settings } = environment;
+  const env = {
+    ...settings,
+    TOSHI_DEMO_GATEWAY_MAX_RISK_PCT: "2",
+    TOSHI_DEMO_GATEWAY_COST_RESERVE_USD: "2",
+    TOSHI_DEMO_GATEWAY_COST_RESERVE_PCT: "3",
+  };
+  const calls = [];
+  let balance = 10_000;
+  const transport = async (url, options) => {
+    calls.push(options.method);
+    if (options.method === "GET") {
+      assert.equal(url, "https://public-api.etoro.com/api/v1/trading/info/demo/pnl");
+      return { status: 200, json: async () => ({ clientPortfolio: {
+        credit: balance, positions: [], orders: [], ordersForOpen: [], ordersForClose: [],
+      } }) };
+    }
+    assert.equal(url, "https://public-api.etoro.com/api/v3/trading/execution/demo/orders");
+    return { status: 202, json: async () => ({ referenceId: reference, orderId: 42 }) };
+  };
+  const request = { ...purchase(), usd: 100 };
+  const health = await invoke(transport, null, env, "Bearer test-secret", "GET");
+  assert.equal(health.body.max_usd, null);
+  assert.equal(health.body.max_risk_pct, 2);
+  assert.equal(health.body.cost_reserve_pct, 3);
+  assert.equal((await invoke(transport, request, env)).status, 202);
+  // 195 + 2 + 5.85 is greater than the approved percentage.
+  const refused = await invoke(transport, { ...request, usd: 195 }, env);
+  assert.deepEqual(refused, { status: 409, body: {
+    account: "demo", reference_id: reference, error: "account_risk_rejected",
+  } });
+  balance = 400;
+  assert.equal((await invoke(transport, request, env)).status, 409);
+  assert.deepEqual(calls, ["GET", "POST", "GET", "GET"]);
+});
+
 test("close sends explicit units and rejects a different position in the acknowledgement", async () => {
   const { account, instrument_id, reference_id, expires_at } = purchase();
   const order = { account, action: "CLOSE", instrument_id, reference_id, expires_at,

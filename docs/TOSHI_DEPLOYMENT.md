@@ -18,7 +18,7 @@ Si el VPS ejecuta una rama local o tiene cambios propios, registrar su revisión
 
 1. Revisar e integrar el PR. Confirmar que no hay otro ejecutor automático enviando órdenes en la misma cuenta virtual. Pausar su temporizador tras revisar sus órdenes pendientes y conservar su diario y el marcador `STOP`. Este módulo espera una cuenta Demo dedicada, con la cartera vacía para la primera activación y sin órdenes de entrada o de salida pendientes.
 2. Actualizar la instalación actual de Stocks Tracker. Ejecutar su migración de DuckDB con `.venv/bin/python -m stocks_tracker.core.db --migrate`. La migración añade las tablas de observaciones para simulación y Demo dentro de la base existente.
-3. Instalar el complemento en la instancia existente con `openclaw plugins install "$HOME/stocks_tracker/integrations/openclaw-toshi"`, adaptando la ruta a la instalación. La versión instalada debe admitir `registerHttpRoute`. Mantener el Gateway en loopback o con HTTPS autorizado. [Instalación de complementos de OpenClaw](https://docs.openclaw.ai/cli/plugins/install)
+3. Instalar el complemento en la instancia existente con `openclaw plugins install "$HOME/stocks_tracker/integrations/openclaw-toshi"`, adaptando la ruta a la instalación. El modo de saldo Demo requiere `toshi-demo` 0.1.3 y una versión de OpenClaw compatible con `registerHttpRoute`. Mantener el Gateway en loopback o con HTTPS autorizado. [Instalación de complementos de OpenClaw](https://docs.openclaw.ai/cli/plugins/install)
 4. Crear el archivo privado de configuración del temporizador en `~/.config/stocks-tracker/toshi-demo.env` con permisos 0600. Apuntar `TOSHI_DEMO_POLICY` a un JSON privado como el ejemplo de abajo. Usar la misma pareja de credenciales eToro Demo en el Gateway y el temporizador. El Gateway prueba su coincidencia mediante un HMAC al iniciar cada ciclo.
 
 | Variable | Dónde | Función |
@@ -28,7 +28,9 @@ Si el VPS ejecuta una rama local o tiene cambios propios, registrar su revisión
 | `TOSHI_DEMO_GATEWAY_ENABLED=1` | Gateway | Habilita la comprobación autenticada de la ruta |
 | `TOSHI_DEMO_GATEWAY_WRITE_ENABLED=1` | Gateway | Autoriza el POST Demo. Mantener sin definir o en `0` durante las comprobaciones |
 | `TOSHI_DEMO_INSTRUMENTS` | Gateway | Mapa JSON de ID eToro a modo de liquidación aprobado a x1 |
-| `TOSHI_DEMO_MAX_USD` | Gateway | Tope técnico por compra. En modo dinámico se obtiene con `--print-gateway-cap`. Se puede omitir en solo lectura |
+| `TOSHI_DEMO_MAX_USD` | Gateway | Tope técnico solo para la política con base fija. Omitir cuando la base sea el saldo Demo |
+| `TOSHI_DEMO_GATEWAY_MAX_RISK_PCT` | Gateway | Riesgo por operación con base en el patrimonio Demo |
+| `TOSHI_DEMO_GATEWAY_COST_RESERVE_USD`, `TOSHI_DEMO_GATEWAY_COST_RESERVE_PCT` | Gateway | Reserva fija y proporcional para el modo de saldo Demo |
 | `TOSHI_DEMO_POLICY` | Temporizador | Ruta absoluta al JSON privado |
 | `TOSHI_DEMO_GATEWAY_URL` | Temporizador | Opcional. Usa `http://127.0.0.1:18789` por defecto. Se admite HTTPS para otra dirección |
 
@@ -41,9 +43,10 @@ Ejemplo de estructura. Sustituir los IDs de ejemplo por los IDs comprobados y ap
   "account_id": 0,
   "customer_id": 0,
   "instruments": {"BTC-USD": 0, "ETH-USD": 0},
+  "capital_basis": "demo_equity",
   "min_order_usd": 10,
   "cost_reserve_usd": 2,
-  "experimental_capital_usd": 0,
+  "cost_reserve_pct": 0,
   "max_position_pct": 0,
   "max_risk_per_trade_pct": 0,
   "max_daily_loss_pct": 0,
@@ -54,11 +57,13 @@ Ejemplo de estructura. Sustituir los IDs de ejemplo por los IDs comprobados y ap
 
 Usar en `stop_file` la ruta absoluta del marcador operativo existente. La activación y los nuevos envíos se bloquean mientras exista. El módulo nunca quita el marcador. `daily_budget_usd` y `total_budget_usd` son opcionales. Si se usan, limitan el nominal bruto acumulado más una reserva de costes y los cierres no reponen el presupuesto. Con ambos omitidos, el motor evalúa nuevas compras en cada ciclo sujeto al saldo, la señal, la reconciliación y los límites de riesgo. Los valores anteriores son ilustrativos.
 
-Para dimensionar las compras automáticamente, omitir `order_usd` y usar en `min_order_usd` el mínimo común comprobado en USD para los instrumentos elegibles. Si se indica `order_usd`, el motor sigue usando ese importe fijo. En modo dinámico el motor calcula el importe con el saldo verificable y el margen de riesgo restante, descuenta la reserva de costes y redondea hacia abajo al centavo. Se abstiene si el importe resultante queda por debajo del mínimo. La reserva de costes debe cubrir el tamaño máximo calculado. El comando `python -m stocks_tracker.toshi.run_demo --print-gateway-cap` lee la política e imprime el valor de `TOSHI_DEMO_MAX_USD` para el Gateway sin acceder al bróker. Ese tope se deriva de la política por orden. La cuenta fuente y el capital aprobado siguen siendo datos distintos.
+Para dimensionar las compras automáticamente, usar `capital_basis=demo_equity`, omitir `order_usd` y `experimental_capital_usd` y usar en `min_order_usd` el mínimo común comprobado en USD. El motor calcula el importe con el efectivo disponible y el margen de riesgo restante, descuenta la reserva de costes y redondea hacia abajo al centavo. La reserva puede combinar un importe fijo en USD y un porcentaje del nominal. El motor se abstiene si queda por debajo del mínimo. El Gateway vuelve a comprobar efectivo, patrimonio y riesgo por operación justo antes de una compra.
 
-Completar `experimental_capital_usd` y los cuatro porcentajes con la política aprobada. Los porcentajes se expresan en puntos porcentuales mayores que cero. La suma del nominal de la orden y su reserva de costes debe caber en el límite por posición y el riesgo por operación. La pérdida máxima de las posiciones abiertas, con su reserva, y la de la nueva compra deben caber dentro del margen restante de pérdida diaria y drawdown. El límite por posición usa el menor entre el capital aprobado y el patrimonio Demo comprobado. El riesgo por operación usa el capital aprobado.
+El comando `python -m stocks_tracker.toshi.run_demo --print-gateway-cap` lee la política sin acceder al bróker. En modo de saldo Demo imprime el porcentaje de riesgo y las reservas para el Gateway. Si se eligió una base fija, muestra `TOSHI_DEMO_MAX_USD` derivado de `experimental_capital_usd` y de los porcentajes. La base fija también admite `order_usd` para reproducir un nominal constante.
 
-La pérdida diaria suma las caídas observadas de patrimonio durante el día UTC, empezando en la última lectura válida anterior al cambio de día cuando existe. Las subidas no reponen ese margen. Para el drawdown, el diario suma la variación del patrimonio de la cuenta Demo al capital del proyecto. Se guarda el máximo observado del proyecto. Ambos límites bloquean nuevas compras y permiten los cierres de posiciones propias. El bloqueo diario dura hasta el siguiente día UTC. El bloqueo por drawdown queda persistido y requiere revisar el diario y la política. Reactivar el motor no borra el máximo ni el bloqueo. El diario queda asociado a la cuenta y al capital. [Cálculo de patrimonio eToro](https://api-portal.etoro.com/guides/calculate-equity)
+Completar los cuatro porcentajes con la política aprobada. La suma del nominal y su reserva debe caber en el límite por posición y el riesgo por operación. La pérdida máxima de las posiciones abiertas y la de la nueva compra deben caber dentro del margen restante de pérdida diaria y drawdown. En modo de saldo Demo, el riesgo por orden y el límite por posición se calculan sobre el patrimonio actual, mientras que la pérdida diaria se limita con el valor observado al inicio del día UTC. La base fija usa el capital aprobado según la política.
+
+La pérdida diaria suma las caídas observadas de patrimonio durante el día UTC, empezando en la última lectura válida anterior al cambio de día cuando existe. Las subidas no reponen ese margen. El drawdown se mide desde el máximo observado del patrimonio Demo en modo de saldo. Con base fija, el diario suma la variación de ese patrimonio al capital del proyecto y guarda su máximo. Ambos límites bloquean nuevas compras y permiten los cierres de posiciones propias. El bloqueo diario dura hasta el siguiente día UTC. El bloqueo por drawdown queda persistido y requiere revisar el diario y la política. Reactivar el motor no borra el máximo ni el bloqueo. El diario queda asociado a la cuenta y a la base de capital. [Cálculo de patrimonio eToro](https://api-portal.etoro.com/guides/calculate-equity)
 
 Si el asistente de OpenClaw se detiene por la verificación del propietario de inferencia, comprobar primero si el cambio llegó a instalarse. Revisar la instalación del complemento local en la versión instalada de OpenClaw y el estado del Gateway. El complemento declara que debe cargar al iniciar el Gateway, con un manifiesto que carece de proveedores de inferencia. Mantener intactas las comprobaciones de confianza y la configuración del proveedor existente. [Activación desde el manifiesto](https://docs.openclaw.ai/plugins/manifest/capabilities)
 
@@ -73,9 +78,9 @@ systemd-run --user --wait --collect --pipe \
   "$HOME/stocks_tracker/.venv/bin/python" -m stocks_tracker.toshi.run_demo --check
 ```
 
-`--check` comprueba la ruta autenticada de OpenClaw, el tope, los instrumentos y las lecturas eToro con cotizaciones recientes. Realiza únicamente solicitudes GET. La comprobación no acredita una ejecución de órdenes.
+`--check` comprueba la ruta autenticada de OpenClaw, los límites del Gateway, los instrumentos y las lecturas eToro con cotizaciones recientes. Realiza únicamente solicitudes GET. La comprobación no acredita una ejecución de órdenes.
 
-Para comprobar solo la ruta del complemento antes de completar la política, usar `--check-gateway` en el mismo comando. Para esa prueba Stocks Tracker necesita el secreto dedicado del Gateway y su URL si difiere del valor local por defecto. El Gateway debe tener sus credenciales e instrumentos configurados. Con la escritura desactivada, el complemento admite la comprobación sin tope nominal y rechaza los POST antes de contactar con eToro. La comprobación completa `--check` sigue validando el tope. Ambas comprobaciones omiten los valores privados del diagnóstico y no abren DuckDB.
+Para comprobar solo la ruta del complemento antes de completar la política, usar `--check-gateway` en el mismo comando. Para esa prueba Stocks Tracker necesita el secreto dedicado del Gateway y su URL si difiere del valor local por defecto. El Gateway debe tener sus credenciales e instrumentos configurados. Con la escritura desactivada, el complemento admite la comprobación sin límite por orden configurado y rechaza los POST antes de contactar con eToro. La comprobación completa `--check` también verifica que los límites coincidan con la política. Ambas comprobaciones omiten los valores privados del diagnóstico y no abren DuckDB.
 
 Tras revisar la configuración y autorizar el envío Demo, establecer `TOSHI_DEMO_GATEWAY_WRITE_ENABLED=1` en el Gateway. Repetir el comando anterior con `--enable`, que comprueba también el permiso de envío. Copiar las unidades de `deploy/systemd/` a las unidades de usuario, recargar y habilitar el temporizador:
 
