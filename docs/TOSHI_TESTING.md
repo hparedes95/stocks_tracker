@@ -24,6 +24,8 @@ La prueba del ciclo automático cubre la pérdida del acuse de compra, la recupe
 
 Las pruebas con carteras de ejemplo verifican que la pérdida diaria y el drawdown bloquean compras, que el cálculo usa el PnL del bróker y que una caída observada en el primer ciclo UTC se compara con el patrimonio previo. La pérdida diaria permanece bloqueada hasta el siguiente día UTC. El bloqueo por drawdown persiste tras volver a habilitar el motor.
 
+Las pruebas de admisión añaden el tope porcentual por posición y riesgo por operación, el margen de pérdida para una nueva compra y un saldo virtual muy superior al capital aprobado, para verificar la base de los límites.
+
 La prueba del panel activa la simulación desde Streamlit, ejecuta dos ciclos con velas sintéticas separadas por cinco minutos y comprueba el historial de decisiones en DuckDB. Después pulsa la parada de emergencia y verifica que la orden simulada pendiente pasa a cancelada y que los ciclos posteriores permanecen bloqueados.
 
 ## Validación manual en simulación

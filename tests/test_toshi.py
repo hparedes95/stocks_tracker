@@ -268,7 +268,9 @@ def test_demo_reconciliation_persists_only_a_complete_fill_once(warehouse, monke
         assert conn.execute("SELECT qty, commission FROM fills").fetchall() == [(0.1, None)]
 
 
-@pytest.mark.parametrize("block", [None, "cash", "budget", "foreign", "stale", "stop", "daily_loss", "drawdown"])
+@pytest.mark.parametrize("block", [None, "cash", "budget", "foreign", "stale", "stop", "daily_loss", "drawdown",
+    "position", "trade_risk", "daily_loss_headroom",
+])
 def test_demo_automatic_cycle_with_reconciliation(warehouse, tmp_path, monkeypatch, block):
     clock = SimpleNamespace(now=NOW, price=100, sent=[], present=False, confirm=False)
     for module in (demo_cycle, demo_dispatch, demo_lookup):
@@ -278,6 +280,8 @@ def test_demo_automatic_cycle_with_reconciliation(warehouse, tmp_path, monkeypat
     policy = demo_cycle.Policy(
         account_id=1234, customer_id=44, instruments=instruments, order_usd=10,
         cost_reserve_usd=1, daily_budget_usd=11, total_budget_usd=22,
+        experimental_capital_usd=1000, max_position_pct=1 if block == "position" else 10,
+        max_risk_per_trade_pct=1 if block == "trade_risk" else 5,
         max_daily_loss_pct=10 if block == "drawdown" else 2,
         max_drawdown_pct=2 if block == "drawdown" else 10,
         stop_file=tmp_path / "STOP",
@@ -305,8 +309,8 @@ def test_demo_automatic_cycle_with_reconciliation(warehouse, tmp_path, monkeypat
             if block == "foreign":
                 positions.append({"positionID": 99, "instrumentID": 101, "units": 0.1})
             credit = 1 if block == "cash" else 1000
-            if block in {"daily_loss", "drawdown"} and clock.now > NOW:
-                credit = 950
+            if clock.now > NOW:
+                credit = {"daily_loss": 950, "drawdown": 950, "daily_loss_headroom": 985}.get(block, credit)
             data = {"clientPortfolio": {"credit": credit, "positions": positions,
                                         "orders": [], "ordersForOpen": [], "ordersForClose": []}}
         elif url.endswith("/market-data/rates"):
@@ -372,15 +376,17 @@ def test_demo_automatic_cycle_with_reconciliation(warehouse, tmp_path, monkeypat
         assert runner().run() == {
             "cash": "hold", "budget": "hold", "foreign": "position_mismatch",
             "stale": "broker_data_unavailable", "stop": "stopped",
-            "daily_loss": "hold", "drawdown": "hold",
+            "daily_loss": "hold", "drawdown": "hold", "position": "hold", "trade_risk": "hold",
+            "daily_loss_headroom": "hold",
         }[block]
         assert not clock.sent
-        if block in {"daily_loss", "drawdown"}:
+        if block in {"daily_loss", "drawdown", "position", "trade_risk", "daily_loss_headroom"}:
+            expected_reason = block if block == "daily_loss_headroom" else block + "_limit"
             with db.connect(read_only=True) as conn:
                 assert conn.execute(
                     "SELECT reason_code FROM decision_log WHERE ticker = ? ORDER BY logged_at DESC LIMIT 1",
                     [BTC],
-                ).fetchone() == (block + "_limit",)
+                ).fetchone() == (expected_reason,)
         return
 
     assert runner().run() == "uncertain"
@@ -408,6 +414,7 @@ def test_dashboard_halts_demo_and_retains_uncertain_dispatch(warehouse, tmp_path
     policy = demo_cycle.Policy(
         account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202},
         order_usd=10, cost_reserve_usd=1, daily_budget_usd=11, total_budget_usd=22,
+        experimental_capital_usd=1000, max_position_pct=10, max_risk_per_trade_pct=5,
         max_daily_loss_pct=2, max_drawdown_pct=10, stop_file=tmp_path / "STOP",
     )
     demo_cycle.set_state("RUNNING", policy=policy)
@@ -515,6 +522,7 @@ def test_demo_enable_rejects_a_read_only_gateway(warehouse, tmp_path, monkeypatc
     policy = demo_cycle.Policy(
         account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202},
         order_usd=10, cost_reserve_usd=1, daily_budget_usd=11, total_budget_usd=22,
+        experimental_capital_usd=1000, max_position_pct=10, max_risk_per_trade_pct=5,
         max_daily_loss_pct=2, max_drawdown_pct=10, stop_file=tmp_path / "STOP",
     )
     gateway = demo_dispatch.OpenClawDemo("https://gateway.example", "fixture")
@@ -538,6 +546,7 @@ def test_demo_loss_limits_latch_and_use_the_last_observation_at_midnight(warehou
     policy = demo_cycle.Policy(
         account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202},
         order_usd=10, cost_reserve_usd=1, daily_budget_usd=11, total_budget_usd=22,
+        experimental_capital_usd=1000, max_position_pct=10, max_risk_per_trade_pct=5,
         max_daily_loss_pct=2, max_drawdown_pct=2 if permanent else 10,
         stop_file=tmp_path / "STOP",
     )
@@ -551,13 +560,13 @@ def test_demo_loss_limits_latch_and_use_the_last_observation_at_midnight(warehou
             return cycle._loss_limit(conn, portfolio, now)
 
     before_midnight = NOW.replace(hour=23, minute=55)
-    assert evaluate(1000, before_midnight) is None
+    assert evaluate(100_000, before_midnight) is None
     rule = "drawdown_limit" if permanent else "daily_loss_limit"
-    reduced = 0 if permanent else 970
+    reduced = 99_000 if permanent else 99_970
     assert evaluate(reduced, before_midnight + timedelta(minutes=5)) == rule
-    assert evaluate(1000, before_midnight + timedelta(minutes=10)) == rule
+    assert evaluate(100_000, before_midnight + timedelta(minutes=10)) == rule
     demo_cycle.set_state("RUNNING", policy=policy)
-    assert evaluate(1000, before_midnight + timedelta(days=1, minutes=5)) == (
+    assert evaluate(100_000, before_midnight + timedelta(days=1, minutes=5)) == (
         "drawdown_limit" if permanent else None
     )
     with db.connect(read_only=True) as conn:
@@ -565,7 +574,7 @@ def test_demo_loss_limits_latch_and_use_the_last_observation_at_midnight(warehou
             SELECT equity, pnl_day, drawdown_pct FROM portfolio_snapshots
             WHERE mode = ? ORDER BY snapshot_at LIMIT 2
         """, [demo_dispatch.MODE]).fetchall() == [
-            (1000, 0, 0), (reduced, reduced - 1000, (1000 - reduced) / 10),
+            (100_000, 0, 0), (reduced, reduced - 100_000, (100_000 - reduced) / 10),
         ]
 
 

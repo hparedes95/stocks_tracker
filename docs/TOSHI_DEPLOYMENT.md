@@ -45,6 +45,9 @@ Ejemplo de estructura. Sustituir los IDs de ejemplo por los IDs comprobados y ap
   "cost_reserve_usd": 2,
   "daily_budget_usd": 12,
   "total_budget_usd": 24,
+  "experimental_capital_usd": 0,
+  "max_position_pct": 0,
+  "max_risk_per_trade_pct": 0,
   "max_daily_loss_pct": 0,
   "max_drawdown_pct": 0,
   "stop_file": "/ruta/privada/STOP"
@@ -53,7 +56,9 @@ Ejemplo de estructura. Sustituir los IDs de ejemplo por los IDs comprobados y ap
 
 Usar en `stop_file` la ruta absoluta del marcador operativo existente. La activación y los nuevos envíos se bloquean mientras exista. El módulo nunca quita el marcador. Los presupuestos limitan el nominal bruto acumulado más una reserva de costes. Los cierres y beneficios no reponen ese presupuesto. Los valores anteriores son ilustrativos.
 
-Completar `max_daily_loss_pct` y `max_drawdown_pct` con los porcentajes aprobados. Se expresan en puntos porcentuales y deben ser mayores que cero. Los dos límites se evalúan con el patrimonio observado en eToro Demo. La pérdida diaria se mide contra la última lectura válida anterior al día UTC o, cuando aún no hay historial, contra la primera lectura. El drawdown se mide contra el máximo registrado. Ambos bloquean nuevas compras y permiten los cierres de posiciones propias. El bloqueo diario dura hasta el siguiente día UTC. El bloqueo por drawdown queda persistido y requiere revisar el diario y la política. Reactivar el motor no borra el máximo ni el bloqueo. [Cálculo de patrimonio eToro](https://api-portal.etoro.com/guides/calculate-equity)
+Completar `experimental_capital_usd` y los cuatro porcentajes con la política aprobada. Los porcentajes se expresan en puntos porcentuales mayores que cero. La suma del nominal de la orden y su reserva de costes debe caber en el límite por posición, el riesgo por operación y el margen restante de pérdida diaria y drawdown. El límite por posición usa el menor entre el capital aprobado y el patrimonio Demo comprobado. El riesgo por operación usa el capital aprobado.
+
+La pérdida diaria suma las caídas observadas de patrimonio durante el día UTC, empezando en la última lectura válida anterior al cambio de día cuando existe. Las subidas no reponen ese margen. Para el drawdown, el diario suma la variación del patrimonio de la cuenta Demo al capital del proyecto. Se guarda el máximo observado del proyecto. Ambos límites bloquean nuevas compras y permiten los cierres de posiciones propias. El bloqueo diario dura hasta el siguiente día UTC. El bloqueo por drawdown queda persistido y requiere revisar el diario y la política. Reactivar el motor no borra el máximo ni el bloqueo. El diario queda asociado a la cuenta y al capital. [Cálculo de patrimonio eToro](https://api-portal.etoro.com/guides/calculate-equity)
 
 Si el asistente de OpenClaw se detiene por la verificación del propietario de inferencia, comprobar primero si el cambio llegó a instalarse. Revisar la instalación del complemento local en la versión instalada de OpenClaw y el estado del Gateway. El complemento declara que debe cargar al iniciar el Gateway, con un manifiesto que carece de proveedores de inferencia. Mantener intactas las comprobaciones de confianza y la configuración del proveedor existente. [Activación desde el manifiesto](https://docs.openclaw.ai/plugins/manifest/capabilities)
 
