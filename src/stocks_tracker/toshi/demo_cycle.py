@@ -9,7 +9,7 @@ import os
 from datetime import datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
-from time import sleep
+from time import monotonic, sleep
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -46,7 +46,10 @@ from .storage import transaction
 MAX_SPREAD = 0.02
 MAX_PRICE_DIVERGENCE = 0.02
 ORDER_LIFETIME = timedelta(seconds=30)
-QUOTE_RETRY_SECONDS = 5
+QUOTE_RETRY_SECONDS = 10
+MAX_QUOTE_ATTEMPTS = 6
+# Reserva parte del tiempo de la unidad systemd para evaluar y despachar.
+QUOTE_RETRY_CUTOFF_SECONDS = 65
 STRATEGY = "toshi_demo_momentum_after_spread_v2"
 CENT = Decimal("0.01")
 
@@ -213,16 +216,14 @@ class DemoCycle:
             cost_reserve_pct=self.policy.cost_reserve_pct if account_mode else None,
         )
 
-    def _read_quotes(self) -> tuple[dict[int, Quote], datetime, dict[str, str]]:
-        market = self.broker.quotes(self.ids)
-        now = utcnow()
+    def _quote_problems(self, market: dict[int, Quote], now: datetime) -> dict[str, str]:
         problems = {}
         for ticker, instrument in self.policy.instruments.items():
             quote = market.get(instrument)
             problem = quote.problem(now) if quote is not None else "sin cotización verificable"
             if problem is not None:
                 problems[ticker] = problem
-        return market, now, problems
+        return problems
 
     def preflight_problem(self, *, require_write: bool = False) -> str | None:
         """Comprueba conexiones Demo con consultas de lectura."""
@@ -239,13 +240,15 @@ class DemoCycle:
             return "la orden y su reserva superan el límite por posición"
         if self.policy.reserve > self.policy.trade_risk_cap(equity):
             return "la orden y su reserva superan el riesgo por operación"
-        _, _, problems = self._read_quotes()
+        market = self.broker.quotes(self.ids)
+        problems = self._quote_problems(market, utcnow())
         if problems:
             detail = ", ".join(f"{ticker} ({reason})" for ticker, reason in problems.items())
             return f"eToro Demo no devolvió cotizaciones utilizables para {detail}"
         return None
 
     def run(self) -> str:
+        started = monotonic()
         with db.connect(read_only=True) as conn:
             state = conn.execute("SELECT state, rearm_note FROM bot_state WHERE mode = ?", [MODE]).fetchone()
             outstanding = conn.execute("""
@@ -274,15 +277,33 @@ class DemoCycle:
             emit("toshi.demo_broker_data_unavailable", level="warning", reason="portfolio")
             return "broker_data_unavailable"
 
-        market, now, problems = self._read_quotes()
+        attempts = []
+        for attempt in range(MAX_QUOTE_ATTEMPTS):
+            if attempt:
+                if monotonic() - started + QUOTE_RETRY_SECONDS >= QUOTE_RETRY_CUTOFF_SECONDS:
+                    break
+                sleep(QUOTE_RETRY_SECONDS)
+                if self.policy.stopped:
+                    return "stopped"
+            market = self.broker.quotes(self.ids)
+            now = utcnow()
+            problems = self._quote_problems(market, now)
+            if attempt and not problems:
+                portfolio = self.broker.portfolio()
+                if portfolio is None:
+                    emit("toshi.demo_broker_data_unavailable", level="warning", reason="portfolio")
+                    return "broker_data_unavailable"
+                now = utcnow()
+                problems = self._quote_problems(market, now)
+            attempts.append({"checked_at": now, "problems": problems})
+            if not problems:
+                break
         if problems:
-            sleep(QUOTE_RETRY_SECONDS)
-            market, now, retry_problems = self._read_quotes()
-            if retry_problems:
-                emit("toshi.demo_broker_data_unavailable", level="warning", reason="quotes",
-                     initial_quotes=problems, retry_quotes=retry_problems)
-                return "broker_data_unavailable"
-            emit("toshi.demo_quotes_recovered", initial_quotes=problems)
+            emit("toshi.demo_broker_data_unavailable", level="warning", reason="quotes",
+                 initial_quotes=attempts[0]["problems"], retry_quotes=problems, quote_attempts=attempts)
+            return "broker_data_unavailable"
+        if len(attempts) > 1:
+            emit("toshi.demo_quotes_recovered", initial_quotes=attempts[0]["problems"], quote_attempts=attempts)
 
         candidate = self._evaluate(quotes, portfolio, market, now)
         if isinstance(candidate, str):
