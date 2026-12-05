@@ -558,7 +558,7 @@ def test_demo_loss_limits_latch_and_use_the_last_observation_at_midnight(warehou
                                           ordersForOpen=[], ordersForClose=[])
         cycle = demo_cycle.DemoCycle(policy, None, None, binding="fixture")
         with demo_cycle.transaction() as conn:
-            return cycle._loss_limit(conn, portfolio, now)
+            return cycle._loss_room(conn, portfolio, now)[0]
 
     before_midnight = NOW.replace(hour=23, minute=55)
     assert evaluate(100_000, before_midnight) is None
@@ -589,7 +589,7 @@ def test_demo_equity_uses_broker_investment_and_unrealized_pnl():
     assert portfolio.equity is None
 
 
-@pytest.mark.parametrize("case", ["no_position", "open_position", "protective_close"])
+@pytest.mark.parametrize("case", ["no_position", "open_position", "protective_close", "dynamic_position"])
 def test_demo_chooses_the_strongest_after_spread_even_after_repeated_buys(
     warehouse, tmp_path, case,
 ):
@@ -597,7 +597,7 @@ def test_demo_chooses_the_strongest_after_spread_even_after_repeated_buys(
     instruments = {BTC: 101, "ETH-USD": 202}
     policy = demo_cycle.Policy(
         account_id=1234, customer_id=44, instruments=instruments,
-        order_usd=10, cost_reserve_usd=1,
+        order_usd=None if case == "dynamic_position" else 10, min_order_usd=10, cost_reserve_usd=1,
         experimental_capital_usd=1000, max_position_pct=10, max_risk_per_trade_pct=5,
         max_daily_loss_pct=3, max_drawdown_pct=10,
         stop_file=tmp_path / "STOP",
@@ -646,6 +646,8 @@ def test_demo_chooses_the_strongest_after_spread_even_after_repeated_buys(
         (BTC, "HOLD"), ("ETH-USD", "BUY"),
     ]
     assert (result[0], result[2].action) == next(row for row in expected if row[1] != "HOLD")
+    if case == "dynamic_position":
+        assert result[2].usd == 18
     with db.connect(read_only=True) as conn:
         assert conn.execute("SELECT ticker, decision FROM decision_log ORDER BY ticker").fetchall() == expected
 
@@ -675,3 +677,29 @@ def test_demo_defers_a_buy_if_the_spread_consumes_the_observed_move(warehouse, t
         assert conn.execute("SELECT reason_code FROM decision_log WHERE ticker = ?", [BTC]).fetchone() == (
             "spread_exceeds_signal",
         )
+
+
+@pytest.mark.parametrize(("cash", "daily_room", "drawdown_room", "budget", "expected"), [
+    (80_000, 300, 1500, float("inf"), (119, None)),
+    (30.456, 300, 1500, float("inf"), (29.45, None)),
+    (80_000, 30, 1500, float("inf"), (29, None)),
+    (80_000, 300, 50, float("inf"), (48.99, None)),
+    (80_000, 300, 1500, 25, (24, None)),
+    (80_000, 10.99, 1500, float("inf"), (None, "daily_loss_headroom")),
+])
+def test_dynamic_demo_size_uses_remaining_risk_without_a_fixed_order_amount(
+    tmp_path, cash, daily_room, drawdown_room, budget, expected,
+):
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202},
+        min_order_usd=10, cost_reserve_usd=1,
+        experimental_capital_usd=6000, max_position_pct=12, max_risk_per_trade_pct=2,
+        max_daily_loss_pct=4, max_drawdown_pct=20, stop_file=tmp_path / "STOP",
+    )
+    positions = [{"positionID": 3, "instrumentID": 101, "units": 1, "amount": 1000,
+                  "unrealizedPnL": {"pnL": 0}}] if cash < 100 else []
+    portfolio = demo_market.Portfolio(credit=cash, positions=positions, orders=[],
+                                      ordersForOpen=[], ordersForClose=[])
+    cycle = demo_cycle.DemoCycle(policy, None, None, binding="fixture")
+    assert policy.gateway_cap_usd == 119
+    assert cycle._size_buy(portfolio, daily_room, drawdown_room, budget) == expected

@@ -6,7 +6,13 @@ from contextlib import contextmanager
 
 from ..core import db
 from ..core.observability import emit
-from .demo_cycle import ConfigurationError, configured_cycle, configured_gateway, set_state
+from .demo_cycle import (
+    ConfigurationError,
+    configured_cycle,
+    configured_gateway,
+    configured_policy,
+    set_state,
+)
 from .demo_dispatch import MODE
 
 
@@ -43,6 +49,7 @@ def main() -> int:
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--check", action="store_true", help="comprueba las conexiones sin enviar órdenes")
     group.add_argument("--check-gateway", action="store_true", help="comprueba solo la ruta Demo de OpenClaw")
+    group.add_argument("--print-gateway-cap", action="store_true", help="muestra el tope por orden derivado de la política")
     group.add_argument("--enable", action="store_true", help="habilita eToro Demo")
     group.add_argument("--halt", action="store_true", help="para el despacho y conserva la conciliación")
     group.add_argument("--disable", action="store_true", help="deshabilita nuevos envíos")
@@ -51,6 +58,9 @@ def main() -> int:
         set_state("HALTED" if args.halt else "DISABLED")
         return 0
     try:
+        if args.print_gateway_cap:
+            print(f"TOSHI_DEMO_MAX_USD={configured_policy().gateway_cap_usd:.2f}")
+            return 0
         if args.check:
             return _report_check(configured_cycle().preflight_problem(), "conexiones de lectura verificadas")
         if args.check_gateway:
@@ -76,12 +86,12 @@ def main() -> int:
     except CycleBusy:
         return db.EXIT_OCUPADO
     except ConfigurationError as exc:
-        if not (args.check or args.check_gateway):
+        if not (args.check or args.check_gateway or args.print_gateway_cap):
             emit("toshi.demo_configuration_unavailable")
         print(f"Toshi Demo: {exc}.", file=sys.stderr)
         return 1
     except (KeyError, OSError, ValueError):
-        if not (args.check or args.check_gateway):
+        if not (args.check or args.check_gateway or args.print_gateway_cap):
             emit("toshi.demo_configuration_unavailable")
         print("Toshi Demo: revisa la política y las variables Demo del servicio.", file=sys.stderr)
         return 1
