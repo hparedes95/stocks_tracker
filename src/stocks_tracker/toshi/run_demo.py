@@ -50,6 +50,8 @@ def main() -> int:
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--check", action="store_true", help="comprueba las conexiones sin enviar órdenes")
     group.add_argument("--check-gateway", action="store_true", help="comprueba solo la ruta Demo de OpenClaw")
+    group.add_argument("--list-equity-universe", action="store_true",
+                       help="lista las acciones y ETF activos con precios para investigar")
     group.add_argument("--print-gateway-cap", action="store_true", help="muestra los límites del Gateway según la política")
     group.add_argument("--enable", action="store_true", help="habilita eToro Demo")
     group.add_argument("--halt", action="store_true", help="para el despacho y conserva la conciliación")
@@ -59,6 +61,18 @@ def main() -> int:
         set_state("HALTED" if args.halt else "DISABLED")
         return 0
     try:
+        if args.list_equity_universe:
+            with db.connect(read_only=True) as conn:
+                assets = conn.execute("""
+                    SELECT i.ticker, i.asset_class, i.exchange, i.currency, max(p.date) AS last_price_date
+                    FROM instruments i JOIN prices_daily p USING (ticker)
+                    WHERE i.is_active AND i.asset_class IN ('equity', 'etf')
+                      AND isfinite(p.adj_close) AND p.adj_close > 0
+                    GROUP BY i.ticker, i.asset_class, i.exchange, i.currency
+                    ORDER BY i.ticker
+                """).df()
+            print(assets.to_json(orient="records", date_format="iso"))
+            return 0
         if args.print_gateway_cap:
             policy = configured_policy()
             if policy.gateway_cap_usd is None:
@@ -95,12 +109,12 @@ def main() -> int:
     except CycleBusy:
         return db.EXIT_OCUPADO
     except ConfigurationError as exc:
-        if not (args.check or args.check_gateway or args.print_gateway_cap):
+        if not (args.check or args.check_gateway or args.print_gateway_cap or args.list_equity_universe):
             emit("toshi.demo_configuration_unavailable")
         print(f"Toshi Demo: {exc}.", file=sys.stderr)
         return 1
     except (KeyError, OSError, ValueError):
-        if not (args.check or args.check_gateway or args.print_gateway_cap):
+        if not (args.check or args.check_gateway or args.print_gateway_cap or args.list_equity_universe):
             emit("toshi.demo_configuration_unavailable")
         print("Toshi Demo: revisa la política y las variables Demo del servicio.", file=sys.stderr)
         return 1
