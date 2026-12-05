@@ -22,6 +22,8 @@ La prueba de conciliación verifica un BUY y un CLOSE con respuestas de prueba d
 
 La prueba del ciclo automático cubre la pérdida del acuse de compra, la recuperación por referencia, el cierre de la posición propia y la conciliación durante una parada. Los casos de efectivo insuficiente, presupuesto agotado, cotización atrasada, una posición ajena y el marcador STOP verifican que el ciclo se abstiene de enviar.
 
+Las pruebas con carteras de ejemplo verifican que la pérdida diaria y el drawdown bloquean compras, que el cálculo usa el PnL del bróker y que una caída observada en el primer ciclo UTC se compara con el patrimonio previo. La pérdida diaria permanece bloqueada hasta el siguiente día UTC. El bloqueo por drawdown persiste tras volver a habilitar el motor.
+
 La prueba del panel activa la simulación desde Streamlit, ejecuta dos ciclos con velas sintéticas separadas por cinco minutos y comprueba el historial de decisiones en DuckDB. Después pulsa la parada de emergencia y verifica que la orden simulada pendiente pasa a cancelada y que los ciclos posteriores permanecen bloqueados.
 
 ## Validación manual en simulación
@@ -34,6 +36,8 @@ El operador informó el 4 de diciembre de 2026 que activó la simulación en `/t
 | 18:56:08 | HOLD (`no_signal`) | HOLD (`no_signal`) |
 
 Tras accionar la parada de emergencia, el siguiente intento mantuvo `HALTED`, el contador quedó en dos y el motor no guardó decisiones adicionales. La cancelación quedó sin verificar en esta sesión porque no había órdenes simuladas pendientes. La prueba automatizada anterior cubre ese caso con velas sintéticas. La sesión manual no contactó con eToro ni modificó el VPS o el `STOP` anterior.
+
+El operador informó que `--check-gateway` terminó con código 0 en el VPS con `toshi-demo` 0.1.2. La ruta autenticada devolvió HTTP 200 y `write_enabled=false`. Gateway y Telegram respondían. El motor y el temporizador Demo seguían deshabilitados y `STOP` activo. La comprobación no envió órdenes.
 
 ## Pendiente en Demo
 
