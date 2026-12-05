@@ -34,6 +34,8 @@ Las pruebas de nominal dinámico verifican el tope derivado de la política, el 
 
 Las pruebas de base sobre saldo comparan dos patrimonios Demo y verifican el ajuste proporcional. También comprueban que una caída del saldo entre la decisión y el despacho produce un rechazo del Gateway sin enviar la orden, y que ese rechazo queda conciliado localmente.
 
+Las pruebas con respuestas simuladas abren y cierran posiciones largas y cortas con multiplicador x2. Verifican que el coste estimado influye en la elección entre x1 y x2, que el Gateway comprueba la exposición efectiva, que se abstiene ante productos incompatibles o costes superiores al límite, y que un cierre de corto se asienta como compra en el diario. La elegibilidad y los costes de cada combinación con la cuenta del VPS siguen pendientes de comprobar.
+
 En Codex Cloud pasaron 86 pruebas de Toshi, paneles y secretos del repositorio, y las 8 pruebas del complemento. `--print-gateway-cap` se verificó con una política temporal de ejemplo que imprimió solo el porcentaje de riesgo y las reservas, sin consultar eToro.
 
 ## Comparación exploratoria con precios intradía

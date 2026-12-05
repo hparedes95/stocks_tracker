@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 from time import monotonic, sleep
-from typing import Annotated, Literal
+from typing import Annotated, Literal, NamedTuple
 from uuid import UUID
 
 from pydantic import (
@@ -33,9 +33,12 @@ from .demo_dispatch import (
     MODE,
     Buy,
     Close,
+    Leverage,
     OpenClawDemo,
+    OpenOrder,
     PositiveID,
     PositiveNumber,
+    Sell,
     dispatch,
     enqueue,
 )
@@ -58,12 +61,33 @@ class ConfigurationError(ValueError):
     """Error de configuración apto para informar sin revelar su contenido."""
 
 
+class TradeOption(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    action: Literal["BUY", "SELL"]
+    settlement: Literal["real", "cfd"]
+    leverage: Leverage
+    minimum_margin_usd: PositiveNumber
+    minimum_exposure_usd: PositiveNumber
+    stop_loss_pct: Annotated[float, Field(gt=0, lt=100, strict=True)]
+    take_profit_pct: Annotated[float, Field(gt=0, lt=100, strict=True)]
+    roundtrip_cost_pct: Annotated[float, Field(ge=0, lt=100, strict=True)]
+    roundtrip_cost_usd: Annotated[float, Field(ge=0, allow_inf_nan=False, strict=True)]
+
+    @model_validator(mode="after")
+    def check_product(self) -> TradeOption:
+        if self.settlement == "real" and (self.action != "BUY" or self.leverage != 1):
+            raise ValueError("El producto al contado solo admite compras a x1")
+        return self
+
+
 class Policy(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     account_id: PositiveID
     customer_id: PositiveID
     instruments: dict[str, Annotated[int, Field(gt=0, le=2**31 - 1, strict=True)]]
+    trade_options: dict[str, list[TradeOption]] = Field(default_factory=dict)
     order_usd: PositiveNumber | None = None
     min_order_usd: PositiveNumber | None = None
     cost_reserve_usd: PositiveNumber
@@ -90,6 +114,11 @@ class Policy(BaseModel):
         if (set(self.instruments) != set(TICKERS)
                 or len(set(self.instruments.values())) != len(TICKERS)):
             raise ValueError("Se requiere un instrumento Demo distinto para BTC y ETH")
+        if self.trade_options and (self.order_usd is not None or not self.trade_options.keys() <= self.instruments.keys()):
+            raise ValueError("Las opciones Demo requieren activos configurados y nominal dinámico")
+        for options in self.trade_options.values():
+            if not options or len({(o.action, o.settlement, o.leverage) for o in options}) != len(options):
+                raise ValueError("Cada opción Demo debe ser única por sentido, liquidación y multiplicador")
         if self.order_usd is None and self.min_order_usd is None:
             raise ValueError("El nominal dinámico requiere el mínimo verificado del bróker")
         if self.order_usd is not None and self.min_order_usd is not None and self.order_usd < self.min_order_usd:
@@ -113,6 +142,16 @@ class Policy(BaseModel):
         if self.capital_basis == "demo_equity":
             return f"etoro_demo:{self.account_id}:{self.customer_id}:capital=demo_equity"
         return f"etoro_demo:{self.account_id}:{self.customer_id}:capital={self.experimental_capital_usd}"
+
+    @property
+    def gateway_products(self) -> dict[str, dict[str, dict[str, list[int]]]]:
+        products = {}
+        for ticker, options in self.trade_options.items():
+            choices = {}
+            for option in sorted(options, key=lambda value: value.leverage):
+                choices.setdefault(option.action, {}).setdefault(option.settlement, []).append(option.leverage)
+            products[str(self.instruments[ticker])] = choices
+        return products
 
     @property
     def stopped(self) -> bool:
@@ -146,7 +185,7 @@ class Policy(BaseModel):
         return capital * self.max_position_pct / 100
 
     def trade_risk_cap(self, broker_equity: float) -> float:
-        # La reserva cubre el nominal íntegro de una compra x1 y sus costes.
+        # Se presupuesta la exposición íntegra, incluidos costes y apalancamiento.
         capital = broker_equity if self.experimental_capital_usd is None else self.experimental_capital_usd
         return capital * self.max_risk_per_trade_pct / 100
 
@@ -183,18 +222,35 @@ def set_state(state: str, *, policy: Policy | None = None) -> None:
             """, [now, state, MODE])
 
 
-def _owned(conn) -> list:
-    return conn.execute("""
+class OwnedPosition(NamedTuple):
+    ticker: str
+    instrument: int
+    position_id: int
+    units: float
+    entry: float
+    short: bool
+    leverage: int | None
+    stop_loss: float | None
+    take_profit: float | None
+
+
+def _owned(conn) -> list[OwnedPosition]:
+    rows = conn.execute("""
         SELECT ticker, (raw::JSON->'order'->>'instrument_id')::BIGINT,
-               (raw::JSON->'verified_fill'->>'position_id')::BIGINT, filled_qty, filled_avg_price
-        FROM orders b WHERE b.mode = ? AND b.side = 'buy' AND b.status = 'filled'
+               (raw::JSON->'verified_fill'->>'position_id')::BIGINT, filled_qty, filled_avg_price,
+               coalesce(raw::JSON->'order'->>'action', 'BUY') = 'SELL', (raw::JSON->'order'->>'leverage')::INTEGER,
+               (raw::JSON->'order'->>'stop_loss')::DOUBLE, (raw::JSON->'order'->>'take_profit')::DOUBLE
+        FROM orders b WHERE b.mode = ? AND b.status = 'filled'
+          AND coalesce(b.raw::JSON->'order'->>'action', CASE WHEN b.side = 'buy' THEN 'BUY' END) IN ('BUY', 'SELL')
           AND NOT EXISTS (
-              SELECT 1 FROM orders c WHERE c.mode = b.mode AND c.side = 'sell'
+              SELECT 1 FROM orders c WHERE c.mode = b.mode
+                AND coalesce(c.raw::JSON->'order'->>'action', CASE WHEN c.side = 'sell' THEN 'CLOSE' END) = 'CLOSE'
                 AND c.status = 'filled'
                 AND (c.raw::JSON->'verified_fill'->>'position_id') =
                     (b.raw::JSON->'verified_fill'->>'position_id')
           )
     """, [MODE]).fetchall()
+    return [OwnedPosition(*row) for row in rows]
 
 
 class DemoCycle:
@@ -214,6 +270,7 @@ class DemoCycle:
             account_risk_pct=self.policy.max_risk_per_trade_pct if account_mode else None,
             cost_reserve_usd=self.policy.cost_reserve_usd if account_mode else None,
             cost_reserve_pct=self.policy.cost_reserve_pct if account_mode else None,
+            products=self.policy.gateway_products,
         )
 
     def _quote_problems(self, market: dict[int, Quote], now: datetime) -> dict[str, str]:
@@ -311,9 +368,44 @@ class DemoCycle:
         ticker, stamp, order = candidate
         reference = enqueue(f"{STRATEGY}:{ticker}:{stamp.isoformat()}:{order.action}", order,
                             expires_at=min(now + ORDER_LIFETIME, stamp + MAX_BAR_AGE), ticker=ticker,
-                            cost_reserve_usd=self.policy.order_cost_reserve(order.usd)
-                            if isinstance(order, Buy) else None)
+                            cost_reserve_usd=self.policy.order_cost_reserve(order.usd * (order.leverage or 1))
+                            if isinstance(order, OpenOrder) else None)
         return dispatch(reference, self.gateway, stop_file=self.policy.stop_file)
+
+    def _entry_order(self, ticker, action, exposure, signal, strength, entry_price):
+        instrument = self.policy.instruments[ticker]
+        options = self.policy.trade_options.get(ticker)
+        if options is None:
+            return Buy(instrument_id=instrument, usd=exposure,
+                       stop_loss=entry_price * (1 - STOP_LOSS),
+                       take_profit=entry_price * (1 + TAKE_PROFIT)), strength * exposure
+
+        candidates = []
+        for option in options:
+            if option.action != action:
+                continue
+            stop_pct = option.stop_loss_pct / 100
+            budget = exposure * min(1.0, STOP_LOSS / stop_pct)
+            margin = float((Decimal(str(budget)) / option.leverage).quantize(CENT, rounding=ROUND_DOWN))
+            value = margin * option.leverage
+            if margin < option.minimum_margin_usd or value < max(self.policy.minimum_nominal,
+                                                                 option.minimum_exposure_usd):
+                continue
+            cost = option.roundtrip_cost_usd + option.roundtrip_cost_pct / 100 * value
+            net = strength * value - cost
+            reserve = self.policy.order_cost_reserve(value)
+            if net <= 0 or cost + (signal - strength) * value > reserve:
+                continue
+            limit = min(signal * value, reserve)
+            direction = 1 if action == "BUY" else -1
+            order_type = Buy if action == "BUY" else Sell
+            order = order_type(
+                instrument_id=instrument, usd=margin, leverage=option.leverage, settlement=option.settlement,
+                cost_limit_usd=limit, stop_loss=entry_price * (1 - direction * stop_pct),
+                take_profit=entry_price * (1 + direction * option.take_profit_pct / 100),
+            )
+            candidates.append((order, net))
+        return max(candidates, key=lambda candidate: (candidate[1], -candidate[0].leverage), default=None)
 
     def _evaluate(self, quotes, portfolio: Portfolio, market, now):
         bars = fresh_bars(quotes, now)
@@ -328,14 +420,22 @@ class DemoCycle:
             positions = _owned(conn)
             if portfolio.busy:
                 return "broker_pending_orders"
-            expected = {(row[2], row[1], row[3]) for row in positions}
+            expected = {(row.position_id, row.instrument, row.units) for row in positions}
             observed = {(pos.positionID, pos.instrumentID, pos.units) for pos in portfolio.positions}
-            owned_by_ticker = {row[0]: row for row in positions}
+            owned_by_ticker = {row.ticker: row for row in positions}
             if (len(owned_by_ticker) != len(positions)
                     or len(portfolio.positions) != len(positions) or observed != expected):
                 return "position_mismatch"
-            if any(self.policy.instruments.get(ticker) != row[1] for ticker, row in owned_by_ticker.items()):
+            if any(self.policy.instruments.get(ticker) != row.instrument for ticker, row in owned_by_ticker.items()):
                 return "instrument_changed"
+            broker_positions = {pos.positionID: pos for pos in portfolio.positions}
+            for position in positions:
+                observed_position = broker_positions[position.position_id]
+                direction = observed_position.isBuy
+                leverage = observed_position.leverage
+                if (direction == position.short or leverage not in (None, position.leverage or 1)
+                        or (position.leverage is not None and (direction is None or leverage is None))):
+                    return "position_mismatch"
 
             loss_limit, daily_room, drawdown_room = self._loss_room(conn, portfolio, now)
             buy_amount, buy_problem = (None, loss_limit) if loss_limit is not None else self._size_buy(
@@ -352,39 +452,52 @@ class DemoCycle:
                 instrument = self.policy.instruments[ticker]
                 rate = market[instrument]
                 position = owned_by_ticker.get(ticker)
-                action, reason = decide(bar, prior, position[4] if position else None, check_protection=False)
-                if position and rate.bid <= position[4] * (1 - STOP_LOSS):
-                    action, reason = "CLOSE", "broker_stop_loss"
-                elif position and rate.bid >= position[4] * (1 + TAKE_PROFIT):
-                    action, reason = "CLOSE", "broker_take_profit"
+                short = position.short if position else False
+                allow_short = any(option.action == "SELL" for option in self.policy.trade_options.get(ticker, ()))
+                action, reason = decide(bar, prior, position.entry if position else None, check_protection=False,
+                                        short=short, allow_short=allow_short)
+                if position:
+                    direction = -1 if short else 1
+                    close_price = rate.ask if short else rate.bid
+                    stop, target = (position.stop_loss, position.take_profit) if position.leverage else (
+                        position.entry * (1 - STOP_LOSS), position.entry * (1 + TAKE_PROFIT),
+                    )
+                    if direction * close_price <= direction * stop:
+                        action, reason = "CLOSE", "broker_stop_loss"
+                    elif direction * close_price >= direction * target:
+                        action, reason = "CLOSE", "broker_take_profit"
 
-                if action == "BUY":
+                if action in ("BUY", "SELL"):
+                    entry_price = rate.ask if action == "BUY" else rate.bid
                     if buy_problem is not None:
                         action, reason = "HOLD", buy_problem
                     elif ((rate.ask - rate.bid) / rate.bid > MAX_SPREAD
-                            or abs(rate.ask / bar[1] - 1) > MAX_PRICE_DIVERGENCE
+                            or abs(entry_price / bar[1] - 1) > MAX_PRICE_DIVERGENCE
                             or bar[0] + MAX_BAR_AGE <= now):
                         action, reason = "HOLD", "admission_limit"
                     else:
-                        strength = bar[1] / prior[1] - 1 - (rate.ask - rate.bid) / rate.ask
+                        signal = abs(bar[1] / prior[1] - 1)
+                        strength = signal - (rate.ask - rate.bid) / rate.ask
                         if strength <= 0:
                             action, reason = "HOLD", "spread_exceeds_signal"
                         else:
-                            candidates[ticker] = (bar[0], Buy(
-                                instrument_id=instrument, usd=buy_amount,
-                                stop_loss=rate.ask * (1 - STOP_LOSS),
-                                take_profit=rate.ask * (1 + TAKE_PROFIT),
-                            ), (False, strength))
+                            entry = self._entry_order(ticker, action, buy_amount, signal, strength, entry_price)
+                            if entry is None:
+                                action, reason = "HOLD", "no_product_after_costs"
+                            else:
+                                order, score = entry
+                                candidates[ticker] = (bar[0], order, (False, score))
                 elif action == "CLOSE":
                     # Para proteger una posición, el precio reciente de eToro
                     # puede justificar un cierre incluso con Yahoo atrasado.
-                    stamp = bar[0] if reason == "negative_momentum" else now
+                    stamp = bar[0] if reason in ("negative_momentum", "positive_momentum") else now
                     if stamp + MAX_BAR_AGE <= now:
                         action, reason = "HOLD", "stale_close_signal"
                     else:
                         urgency = {"broker_stop_loss": 3, "broker_take_profit": 2}.get(reason, 1)
                         candidates[ticker] = (stamp, Close(
-                            instrument_id=instrument, position_id=position[2], units=position[3],
+                            instrument_id=instrument, position_id=position.position_id, units=position.units,
+                            position_side="short" if short else None,
                         ), (True, urgency))
 
                 if bar and (prior is None or bar[0] > prior[0]):
@@ -399,6 +512,10 @@ class DemoCycle:
                 if ticker in candidates and ticker != selected:
                     action, reason = "HOLD", "other_signal_prioritized"
                 evidence = {"bid": rate.bid, "ask": rate.ask}
+                if ticker == selected and isinstance(candidates[ticker][1], OpenOrder):
+                    order = candidates[ticker][1]
+                    evidence.update(leverage=order.leverage or 1, margin_usd=order.usd,
+                                    exposure_usd=order.usd * (order.leverage or 1), settlement=order.settlement)
                 if bar:
                     evidence.update(bar_closed_at=bar[0].isoformat(), price=bar[1])
                 conn.execute("""
@@ -480,7 +597,9 @@ class DemoCycle:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
         """, [now, MODE, STRATEGY, portfolio.credit, broker_equity, len(portfolio.positions),
               peak, drawdown, broker_equity - baseline, broker_equity - anchor])
-        open_exposure = max(0, broker_equity - portfolio.credit)
+        open_exposure = sum(max(0, pos.amount * (pos.leverage or 1)
+                                + (-1 if pos.isBuy is False else 1) * pos.unrealizedPnL.pnL)
+                            for pos in portfolio.positions)
         open_reserve = (open_exposure * (1 + self.policy.cost_reserve_pct / 100)
                         + len(portfolio.positions) * self.policy.cost_reserve_usd)
         return rule, daily_cap - day_loss - open_reserve, project_equity - drawdown_floor - open_reserve
@@ -522,17 +641,21 @@ class DemoCycle:
         if daily is None and cumulative is None:
             return float("inf")
         day, total = conn.execute("""
+            WITH openings AS (
+                SELECT submitted_at, (raw::JSON->>'cost_reserve_usd')::DOUBLE AS cost_reserve,
+                    (raw::JSON->'order'->>'usd')::DOUBLE * coalesce((raw::JSON->'order'->>'leverage')::INTEGER, 1)
+                        AS exposure
+                FROM orders WHERE mode = ? AND submitted_at IS NOT NULL
+                  AND coalesce(raw::JSON->'order'->>'action', CASE WHEN side = 'buy' THEN 'BUY' END) IN ('BUY', 'SELL')
+                  AND status <> 'cancelled'
+            ), reserves AS (
+                SELECT submitted_at, exposure + coalesce(cost_reserve, ? + exposure * ? / 100) AS reserved
+                FROM openings
+            )
             SELECT coalesce(sum(reserved) FILTER (WHERE submitted_at >= date_trunc('day', ?::TIMESTAMP)), 0),
                    coalesce(sum(reserved), 0)
-            FROM (
-                SELECT submitted_at,
-                    (raw::JSON->'order'->>'usd')::DOUBLE
-                        + coalesce((raw::JSON->>'cost_reserve_usd')::DOUBLE,
-                            ? + (raw::JSON->'order'->>'usd')::DOUBLE * ? / 100) AS reserved
-                FROM orders WHERE mode = ? AND side = 'buy' AND submitted_at IS NOT NULL
-                  AND status <> 'cancelled'
-            )
-        """, [now, self.policy.cost_reserve_usd, self.policy.cost_reserve_pct, MODE]).fetchone()
+            FROM reserves
+        """, [MODE, self.policy.cost_reserve_usd, self.policy.cost_reserve_pct, now]).fetchone()
         return min(daily - day if daily is not None else float("inf"),
                    cumulative - total if cumulative is not None else float("inf"))
 

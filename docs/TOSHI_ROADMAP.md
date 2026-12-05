@@ -14,4 +14,6 @@ Rama de desarrollo `feature/toshi-integration`, basada en la rama predeterminada
 
 Completar la política aprobada y ejecutar la comprobación de solo lectura contra la cuenta virtual. Validar apertura, gestión, cierre y recuperación con señales que se produzcan naturalmente, y después medir estabilidad. Ante cierres con acuse perdido o fuera del ciclo, la conciliación automática queda bloqueada hasta revisar la evidencia del bróker.
 
-Quedan para incrementos posteriores el backtesting intradía con costes, la integración de los indicadores existentes con estrategias adicionales, SELL para cortos si se autoriza esa estrategia, configuración de riesgo, operaciones cerradas agrupadas y noticias con consumo de tokens visible.
+El motor Demo admite aperturas largas y cortas y compara multiplicadores cuando la política autoriza los productos. Quedan por verificar en la cuenta Demo la elegibilidad y los costes de cada combinación y observar sus primeras ejecuciones naturales.
+
+Quedan para incrementos posteriores ampliar el backtesting intradía con costes para estos productos, integrar los indicadores existentes con estrategias adicionales, ampliar la configuración de riesgo y las operaciones cerradas agrupadas e incorporar noticias con consumo de tokens visible.

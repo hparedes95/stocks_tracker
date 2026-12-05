@@ -18,7 +18,7 @@ Si el VPS ejecuta una rama local o tiene cambios propios, registrar su revisión
 
 1. Revisar e integrar el PR. Confirmar que no hay otro ejecutor automático enviando órdenes en la misma cuenta virtual. Pausar su temporizador tras revisar sus órdenes pendientes y conservar su diario y el marcador `STOP`. Este módulo espera una cuenta Demo dedicada, con la cartera vacía para la primera activación y sin órdenes de entrada o de salida pendientes.
 2. Actualizar la instalación actual de Stocks Tracker. Ejecutar su migración de DuckDB con `.venv/bin/python -m stocks_tracker.core.db --migrate`. La migración añade las tablas de observaciones para simulación y Demo dentro de la base existente.
-3. Instalar el complemento en la instancia existente con `openclaw plugins install "$HOME/stocks_tracker/integrations/openclaw-toshi"`, adaptando la ruta a la instalación. El modo de saldo Demo requiere `toshi-demo` 0.1.3 y una versión de OpenClaw compatible con `registerHttpRoute`. Mantener el Gateway en loopback o con HTTPS autorizado. [Instalación de complementos de OpenClaw](https://docs.openclaw.ai/cli/plugins/install)
+3. Instalar el complemento en la instancia existente con `openclaw plugins install "$HOME/stocks_tracker/integrations/openclaw-toshi"`, adaptando la ruta a la instalación. El modo de saldo Demo requiere `toshi-demo` 0.1.3 o posterior y las opciones de producto requieren 0.2.0 o posterior. OpenClaw debe admitir `registerHttpRoute`. Mantener el Gateway en loopback o con HTTPS autorizado. [Instalación de complementos de OpenClaw](https://docs.openclaw.ai/cli/plugins/install)
 4. Crear el archivo privado de configuración del temporizador en `~/.config/stocks-tracker/toshi-demo.env` con permisos 0600. Apuntar `TOSHI_DEMO_POLICY` a un JSON privado como el ejemplo de abajo. Usar la misma pareja de credenciales eToro Demo en el Gateway y el temporizador. El Gateway prueba su coincidencia mediante un HMAC al iniciar cada ciclo.
 
 | Variable | Dónde | Función |
@@ -28,6 +28,7 @@ Si el VPS ejecuta una rama local o tiene cambios propios, registrar su revisión
 | `TOSHI_DEMO_GATEWAY_ENABLED=1` | Gateway | Habilita la comprobación autenticada de la ruta |
 | `TOSHI_DEMO_GATEWAY_WRITE_ENABLED=1` | Gateway | Autoriza el POST Demo. Mantener sin definir o en `0` durante las comprobaciones |
 | `TOSHI_DEMO_INSTRUMENTS` | Gateway | Mapa JSON de ID eToro a modo de liquidación aprobado a x1 |
+| `TOSHI_DEMO_PRODUCTS` | Gateway | Mapa opcional de instrumentos, direcciones, liquidaciones y multiplicadores. Obtenerlo con `--print-gateway-cap` |
 | `TOSHI_DEMO_MAX_USD` | Gateway | Tope técnico solo para la política con base fija. Omitir cuando la base sea el saldo Demo |
 | `TOSHI_DEMO_GATEWAY_MAX_RISK_PCT` | Gateway | Riesgo por operación con base en el patrimonio Demo |
 | `TOSHI_DEMO_GATEWAY_COST_RESERVE_USD`, `TOSHI_DEMO_GATEWAY_COST_RESERVE_PCT` | Gateway | Reserva fija y proporcional para el modo de saldo Demo |
@@ -65,6 +66,16 @@ Completar los cuatro porcentajes con la política aprobada. La suma del nominal 
 
 La pérdida diaria suma las caídas observadas de patrimonio durante el día UTC, empezando en la última lectura válida anterior al cambio de día cuando existe. Las subidas no reponen ese margen. El drawdown se mide desde el máximo observado del patrimonio Demo en modo de saldo. Con base fija, el diario suma la variación de ese patrimonio al capital del proyecto y guarda su máximo. Ambos límites bloquean nuevas compras y permiten los cierres de posiciones propias. El bloqueo diario dura hasta el siguiente día UTC. El bloqueo por drawdown queda persistido y requiere revisar el diario y la política. Reactivar el motor no borra el máximo ni el bloqueo. El diario queda asociado a la cuenta y a la base de capital. [Cálculo de patrimonio eToro](https://api-portal.etoro.com/guides/calculate-equity)
 
+### Largos, cortos y multiplicadores
+
+Con `trade_options` omitido rige la política existente de largos a x1. Si se configura un activo, la lista define qué opciones puede comparar para ese activo. Incluir también su largo a x1 si está permitido y se quiere conservar. Los cortos y otros multiplicadores usan `cfd`. Cada combinación debe estar disponible para la cuenta Demo concreta. Consultar los mínimos en USD, el sentido, los multiplicadores, el permiso de cierre y las protecciones mediante la consulta informativa de elegibilidad. [Elegibilidad de eToro Demo](https://api-portal.etoro.com/api-reference/trading--demo/check-instrument-trading-eligibility)
+
+Cada objeto contiene `action` (`BUY` para largo, `SELL` para corto), `settlement` (`real` para contado, `cfd` para CFD), `leverage`, `minimum_margin_usd`, `minimum_exposure_usd`, `stop_loss_pct`, `take_profit_pct`, `roundtrip_cost_pct` y `roundtrip_cost_usd`. Los porcentajes de protección son distancias sobre el precio del activo. Estimar apertura, cierre y financiación con las condiciones del producto y la consulta informativa de costes. La estimación configurable excluye el diferencial porque el motor lo estima con bid y ask. [Estimación de costes Demo](https://api-portal.etoro.com/api-reference/trading--demo/get-what-if-trading-cost-breakdown)
+
+El motor dimensiona la exposición en USD y redondea hacia abajo el margen que envía a eToro. Los límites de riesgo, posición y presupuesto reservan el nominal expuesto más costes. Un stop más lejano reduce el tamaño. El Gateway vuelve a consultar elegibilidad y una estimación de costes antes de enviar una apertura configurada. Los stops pueden ejecutarse a un precio distinto del solicitado y una estimación no garantiza el coste final.
+
+Generar `TOSHI_DEMO_PRODUCTS` a partir del mismo archivo de política con `--print-gateway-cap`. Verificar `--check` con ambos entornos, comprobar en solo lectura las combinaciones nuevas y sus costes, y probarlas primero en Demo. Las posiciones existentes conservan en el diario el sentido, el multiplicador y los niveles usados al abrirlas.
+
 Si el asistente de OpenClaw se detiene por la verificación del propietario de inferencia, comprobar primero si el cambio llegó a instalarse. Revisar la instalación del complemento local en la versión instalada de OpenClaw y el estado del Gateway. El complemento declara que debe cargar al iniciar el Gateway, con un manifiesto que carece de proveedores de inferencia. Mantener intactas las comprobaciones de confianza y la configuración del proveedor existente. [Activación desde el manifiesto](https://docs.openclaw.ai/plugins/manifest/capabilities)
 
 ## Comprobar y habilitar
@@ -101,4 +112,4 @@ La **Parada de emergencia Demo** del panel o `python -m stocks_tracker.toshi.run
 
 Un cierre con acuse perdido sin ID, una ejecución parcial, una posición no reconocida o una posición que desaparece de la cartera por un cierre externo requieren revisión. El motor bloquea nuevos envíos ante esas discrepancias. Conservar los UUID y el diario. Verificar el estado en eToro antes de cualquier reactivación.
 
-Para revertir el código, detener los ciclos y volver a la revisión anterior. Conservar las tablas y filas `toshi_simulated` y `toshi_etoro_demo` para auditoría. El comando `--verify-backups` de `core.db` comprueba las copias de migración antes de plantear una restauración completa.
+Para revertir el código, detener los ciclos y conciliar los pendientes. Si la revisión anterior carece de soporte para una posición corta o apalancada que sigue abierta, revisarla y cerrarla con la revisión compatible antes de volver a la anterior. Conservar las tablas y filas `toshi_simulated` y `toshi_etoro_demo` para auditoría. El comando `--verify-backups` de `core.db` comprueba las copias de migración antes de plantear una restauración completa.

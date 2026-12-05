@@ -78,23 +78,32 @@ def fresh_bars(quotes: pd.DataFrame, now: datetime) -> dict[str, tuple[datetime,
     return bars
 
 
-def decide(bar, prior, entry, *, check_protection: bool = True) -> tuple[str, str]:
+def decide(
+    bar, prior, entry, *, check_protection: bool = True, short: bool = False, allow_short: bool = False,
+) -> tuple[str, str]:
     if bar is None:
         return "HOLD", "no_fresh_bar"
     stamp, price = bar
     if prior and stamp <= prior[0]:
         return "HOLD", "bar_already_seen"
     if entry is not None and check_protection:
-        if price <= entry * (1 - STOP_LOSS):
+        direction = -1 if short else 1
+        if direction * price <= direction * entry * (1 - direction * STOP_LOSS):
             return "CLOSE", "stop_loss"
-        if price >= entry * (1 + TAKE_PROFIT):
+        if direction * price >= direction * entry * (1 + direction * TAKE_PROFIT):
             return "CLOSE", "take_profit"
     if prior and timedelta(minutes=1) <= stamp - prior[0] <= MAX_BAR_GAP:
         change = price / prior[1] - 1
-        if entry is not None and change <= -MOMENTUM:
-            return "CLOSE", "negative_momentum"
-        if entry is None and change >= MOMENTUM:
-            return "BUY", "positive_momentum"
+        if entry is not None:
+            if short and change >= MOMENTUM:
+                return "CLOSE", "positive_momentum"
+            if not short and change <= -MOMENTUM:
+                return "CLOSE", "negative_momentum"
+        else:
+            if change >= MOMENTUM:
+                return "BUY", "positive_momentum"
+            if allow_short and change <= -MOMENTUM:
+                return "SELL", "negative_momentum"
     return "HOLD", "no_signal"
 
 

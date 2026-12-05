@@ -729,6 +729,103 @@ def test_demo_defers_a_buy_if_the_spread_consumes_the_observed_move(warehouse, t
         )
 
 
+@pytest.mark.parametrize("action", ["BUY", "SELL"])
+def test_demo_selects_net_cost_leverage_and_reconciles_both_directions(warehouse, tmp_path, monkeypatch, action):
+    short = action == "SELL"
+    clock = SimpleNamespace(now=NOW, price=100, position=False)
+    for module in (demo_cycle, demo_dispatch, demo_lookup):
+        monkeypatch.setattr(module, "utcnow", lambda: clock.now)
+    options = [
+        {"action": action, "settlement": "cfd", "leverage": leverage, "minimum_margin_usd": 10,
+         "minimum_exposure_usd": 10, "stop_loss_pct": 3, "take_profit_pct": 5,
+         "roundtrip_cost_pct": cost, "roundtrip_cost_usd": 0}
+        for leverage, cost in ((1, 0.8), (2, 0.1))
+    ]
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202}, trade_options={BTC: options},
+        min_order_usd=10, cost_reserve_usd=1, capital_basis="demo_equity", max_position_pct=10,
+        max_risk_per_trade_pct=5, max_daily_loss_pct=10, max_drawdown_pct=10, stop_file=tmp_path / "STOP",
+    )
+    assert policy.gateway_products == {"101": {action: {"cfd": [1, 2]}}}
+    demo_cycle.set_state("RUNNING", policy=policy)
+    sent = []
+
+    def get(url, *, params=None, **_):
+        if url.startswith("https://gateway.example"):
+            data = {"account": "demo", "binding": "fixture", "max_usd": None, "write_enabled": True,
+                    "max_risk_pct": 5, "cost_reserve_usd": 1, "cost_reserve_pct": 0,
+                    "instruments": {"101": "real", "202": "real"}, "products": policy.gateway_products}
+        elif url.endswith("/demo/pnl"):
+            positions = [{"positionId": 10, "instrumentId": 101, "units": 0.49,
+                          "amount": 24.5, "unrealizedPnL": {"pnL": 0},
+                          "isBuy": not short, "leverage": 2}] if clock.position else []
+            data = {"clientPortfolio": {"credit": 975.5 if positions else 1000, "positions": positions,
+                                        "orders": [], "ordersForOpen": [], "ordersForClose": []}}
+        elif url.endswith("/market-data/rates"):
+            data = {"results": [{"instrumentId": instrument, "quoteType": "realtime",
+                                 "date": clock.now.isoformat() + "Z", "bid": clock.price, "ask": clock.price}
+                                for instrument in (101, 202)]}
+        elif url.endswith("/demo/orders:lookup"):
+            assert params == {"referenceId": sent[0]["reference_id"]}
+            data = {"accountId": 1234, "orderId": 42, "status": {"id": 3}, "action": "open",
+                    "transaction": "sellShort" if short else "buy", "requestedAmount": 24.5,
+                    "asset": {"instrumentId": 101, "leverage": 2, "side": "short" if short else "long",
+                              "settlementType": "cfd"}, "positionExecutions": [{"positionId": 10, "openingData": {
+                                  "orderId": 42, "executionTime": "2026-12-04T12:05:01Z",
+                                  "units": 0.49, "avgPrice": 99 if short else 101,
+                              }}]}
+        else:
+            assert url.endswith("/demo/close-orders/43")
+            data = {"CID": 44, "orderID": 43, "statusID": 3, "instrumentID": 101,
+                    "positions": [{"positionID": 10, "occurred": "2026-12-04T12:15:01Z",
+                                   "units": 0.49, "rate": clock.price}]}
+        return SimpleNamespace(status_code=200, json=lambda: data, content=json.dumps(data).encode())
+
+    def post(url, *, json: dict, **_):
+        assert url == "https://gateway.example/toshi/demo/orders"
+        sent.append(json)
+        receipt = {"account": "demo", "reference_id": json["reference_id"], "broker_order_id": 41 + len(sent)}
+        return SimpleNamespace(status_code=202, content=encode(receipt))
+
+    def encode(data):
+        return json.dumps(data).encode()
+
+    def candles(_tickers, *, closed_only):
+        assert closed_only
+        return pd.DataFrame([{"ticker": BTC, "source": "yfinance", "price": clock.price,
+                              "bar_closed_at": clock.now.replace(tzinfo=UTC)}])
+
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(requests, "post", post)
+    gateway = demo_dispatch.OpenClawDemo("https://gateway.example", "fixture")
+    broker = demo_market.EtoroDemoMarket("fixture-app", "fixture-user", account_id=1234, customer_id=44)
+    runner = demo_cycle.DemoCycle(policy, gateway, broker, binding="fixture",
+                                  provider=SimpleNamespace(fetch_quotes=candles))
+    assert runner.run() == "hold"
+    clock.now += timedelta(minutes=5)
+    clock.price = 99 if short else 101
+    assert runner.run() == "acknowledged"
+    opening, = sent
+    assert (opening["action"], opening["usd"], opening["leverage"]) == (action, 24.5, 2)
+    clock.now += timedelta(minutes=5)
+    clock.position = True
+    assert runner.run() == "reconciled"
+    clock.now += timedelta(minutes=5)
+    clock.price = 100.5 if short else 99.5
+    assert runner.run() == "acknowledged"
+    closing = sent[-1]
+    assert (closing["action"], closing["position_id"], closing["units"]) == ("CLOSE", 10, 0.49)
+    assert closing.get("position_side") == ("short" if short else None)
+    clock.now += timedelta(minutes=5)
+    clock.position = False
+    assert runner.run() == "reconciled"
+    with db.connect(read_only=True) as conn:
+        assert demo_cycle._owned(conn) == []
+        assert conn.execute("SELECT side FROM fills ORDER BY filled_at").fetchall() == (
+            [("sell",), ("buy",)] if short else [("buy",), ("sell",)]
+        )
+
+
 @pytest.mark.parametrize(("cash", "daily_room", "drawdown_room", "budget", "expected"), [
     (80_000, 300, 1500, float("inf"), (119, None)),
     (30.456, 300, 1500, float("inf"), (29.45, None)),

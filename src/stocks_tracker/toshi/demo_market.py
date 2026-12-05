@@ -3,9 +3,9 @@
 import math
 from datetime import UTC, datetime
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import AliasChoices, BaseModel, Field, StrictBool, ValidationError
 
-from .demo_dispatch import PositiveID, PositiveNumber
+from .demo_dispatch import Leverage, PositiveID, PositiveNumber
 from .demo_lookup import EtoroDemoLookup
 
 
@@ -14,9 +14,11 @@ class _UnrealizedPnL(BaseModel):
 
 
 class Position(BaseModel):
-    positionID: PositiveID
-    instrumentID: PositiveID
+    positionID: PositiveID = Field(validation_alias=AliasChoices("positionID", "positionId"))
+    instrumentID: PositiveID = Field(validation_alias=AliasChoices("instrumentID", "instrumentId"))
     units: PositiveNumber
+    isBuy: StrictBool | None = None
+    leverage: Leverage | None = None
     amount: float | None = Field(default=None, ge=0, allow_inf_nan=False, strict=True)
     unrealizedPnL: _UnrealizedPnL | None = None
 

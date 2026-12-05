@@ -46,29 +46,44 @@ function brokerRequest(order, env, maxUsd) {
   ) return null;
 
   const eligible = JSON.parse(env.TOSHI_DEMO_INSTRUMENTS ?? "{}");
-  const settlement = Object.hasOwn(eligible, String(order.instrument_id))
+  const defaultSettlement = Object.hasOwn(eligible, String(order.instrument_id))
     ? eligible[order.instrument_id]
     : null;
-  if (!["real", "cfd"].includes(settlement)) return null;
+  if (!["real", "cfd"].includes(defaultSettlement)) return null;
 
-  if (order.action === "BUY") {
-    if (!permittedFields(order, ["usd", "stop_loss", "take_profit"])
-        || !positive(order.usd) || (positive(maxUsd) && order.usd > maxUsd)
+  if (order.action === "BUY" || order.action === "SELL") {
+    const short = order.action === "SELL";
+    const fields = ["usd", "stop_loss", "take_profit"];
+    const explicit = Object.hasOwn(order, "leverage");
+    const products = JSON.parse(env.TOSHI_DEMO_PRODUCTS ?? "{}");
+    const venue = products[order.instrument_id];
+    const settlement = explicit ? order.settlement : defaultSettlement;
+    const leverage = explicit ? order.leverage : 1;
+    const exposure = order.usd * leverage;
+    if (!id(leverage) || leverage > 2147483647 || !["real", "cfd"].includes(settlement)
+        || (settlement === "real" && (short || leverage !== 1))
+        || (!explicit && (short || venue !== undefined))
+        || (explicit && (!Array.isArray(venue?.[order.action]?.[settlement])
+          || !venue[order.action][settlement].includes(leverage) || !positive(order.cost_limit_usd)))
+        || !permittedFields(order, explicit ? [...fields, "leverage", "settlement", "cost_limit_usd"] : fields)
+        || !positive(order.usd) || !positive(exposure) || (positive(maxUsd) && exposure > maxUsd)
         || !positive(order.stop_loss) || !positive(order.take_profit)
-        || order.stop_loss >= order.take_profit) return null;
+        || (short ? order.stop_loss <= order.take_profit : order.stop_loss >= order.take_profit)) return null;
     return {
       path: "/api/v3/trading/execution/demo/orders",
       status: 202,
       body: {
-        action: "open", transaction: "buy", instrumentId: order.instrument_id,
-        settlementType: settlement, orderType: "mkt", leverage: 1,
+        action: "open", transaction: short ? "sellShort" : "buy", instrumentId: order.instrument_id,
+        settlementType: settlement, orderType: "mkt", leverage,
         amount: order.usd, orderCurrency: "usd",
         stopLossRate: order.stop_loss, takeProfitRate: order.take_profit,
       },
+      explicit,
       verify: (ack) => ack.referenceId === order.reference_id ? ack.orderId : null,
     };
   }
-  if (order.action === "CLOSE" && permittedFields(order, ["position_id", "units"])
+  const closeFields = order.position_side === "short" ? ["position_id", "units", "position_side"] : ["position_id", "units"];
+  if (order.action === "CLOSE" && permittedFields(order, closeFields)
       && id(order.position_id) && positive(order.units)) {
     return {
       path: "/api/v1/trading/execution/demo/market-close-orders/positions/" + order.position_id,
@@ -91,6 +106,47 @@ function etoroHeaders(env, reference) {
   };
 }
 
+async function productAllows(http, env, order, body, costLimit) {
+  async function preview(endpoint, input) {
+    const response = await http(etoro + "/api/v2/trading/info/demo/" + endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...etoroHeaders(env, randomUUID()) },
+      body: JSON.stringify(input), redirect: "error", signal: AbortSignal.timeout(3000),
+    });
+    if (response.status !== 200) throw new Error("preview_unavailable");
+    return response.json();
+  }
+
+  try {
+    const [eligibility, estimate] = await Promise.all([
+      preview("eligibility", { instrumentIds: [order.instrument_id], currency: "USD" }),
+      preview("costs", body),
+    ]);
+    if (eligibility.currency !== "USD" || eligibility.eligibilities.length !== 1) return false;
+    const [instrument] = eligibility.eligibilities;
+    if (instrument.instrumentId !== order.instrument_id
+        || instrument.allowOpenPosition !== true || instrument.allowClosePosition !== true
+        || !["Both", "Amount"].includes(instrument.allowedOrderQuantityType)
+        || !Number.isFinite(instrument.minPositionExposure) || instrument.minPositionExposure < 0
+        || order.usd * order.leverage < instrument.minPositionExposure) return false;
+    const direction = order.action === "SELL" ? "SHORT" : "LONG";
+    const supported = instrument.leverageConfigs.some((product) => (
+      product.direction === direction && product.settlementType.toLowerCase() === order.settlement
+      && product.isPotential === false && product.allowStopLossTakeProfit === true
+      && product.leverageValues.includes(order.leverage)
+      && Number.isFinite(product.minPositionAmount) && product.minPositionAmount >= 0
+      && order.usd >= product.minPositionAmount
+    ));
+    if (!supported || estimate.instrumentId !== order.instrument_id || !Array.isArray(estimate.costs)
+        || !estimate.costs.length || !estimate.costs.every(
+          (cost) => cost.currency === "USD" && Number.isFinite(cost.value),
+        )) return false;
+    return estimate.costs.reduce((sum, cost) => sum + Math.abs(cost.value), 0) <= costLimit;
+  } catch {
+    return false;
+  }
+}
+
 async function accountRiskAllows(http, env, order, riskPct, costUsd, costPct) {
   try {
     const reply = await http(etoro + "/api/v1/trading/info/demo/pnl", {
@@ -104,7 +160,8 @@ async function accountRiskAllows(http, env, order, riskPct, costUsd, costPct) {
         )
         || (portfolio.mirrors !== undefined
           && (!Array.isArray(portfolio.mirrors) || portfolio.mirrors.length > 0))) return false;
-    const reserve = order.usd + costUsd + order.usd * costPct / 100;
+    const exposure = order.usd * (order.leverage ?? 1);
+    const reserve = exposure + costUsd + exposure * costPct / 100;
     if (!Number.isFinite(portfolio.credit) || portfolio.credit < reserve) return false;
     let equity = portfolio.credit;
     for (const position of portfolio.positions) {
@@ -144,6 +201,7 @@ export function demoHandler(env = process.env, http = fetch) {
     if (req.method === "GET") {
       try {
         const instruments = JSON.parse(env.TOSHI_DEMO_INSTRUMENTS ?? "{}");
+        const products = JSON.parse(env.TOSHI_DEMO_PRODUCTS ?? "{}");
         const binding = createHmac("sha256", env.TOSHI_DEMO_GATEWAY_SECRET)
           .update(env.TOSHI_ETORO_APP_KEY + "\0" + env.TOSHI_ETORO_USER_KEY).digest("hex");
         if (!Object.keys(instruments).length) {
@@ -153,7 +211,7 @@ export function demoHandler(env = process.env, http = fetch) {
           account: "demo", binding, instruments, max_usd: positive(maxUsd) ? maxUsd : null,
           max_risk_pct: accountRisk ? riskPct : null, cost_reserve_usd: accountRisk ? costUsd : null,
           cost_reserve_pct: accountRisk ? costPct : null,
-          write_enabled: writeEnabled,
+          write_enabled: writeEnabled, products,
         });
       } catch {
         return send(res, 503, { error: "policy_unavailable" });
@@ -168,7 +226,17 @@ export function demoHandler(env = process.env, http = fetch) {
       return send(res, 400, { error: "invalid_request" });
     }
     if (!request) return send(res, 400, { error: "invalid_order" });
-    if (accountRisk && order.action === "BUY"
+    if (request.explicit) {
+      const reserve = accountRisk ? costUsd + order.usd * order.leverage * costPct / 100 : Infinity;
+      const costLimit = Math.min(order.cost_limit_usd, reserve);
+      if (!await productAllows(http, env, order, request.body, costLimit)
+          || Date.parse(order.expires_at) <= Date.now()) {
+        return send(res, 409, {
+          account: "demo", reference_id: order.reference_id, error: "product_unavailable",
+        });
+      }
+    }
+    if (accountRisk && order.action !== "CLOSE"
         && (!await accountRiskAllows(http, env, order, riskPct, costUsd, costPct)
           || Date.parse(order.expires_at) <= Date.now())) {
       return send(res, 409, {

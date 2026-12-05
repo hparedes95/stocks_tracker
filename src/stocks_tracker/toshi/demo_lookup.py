@@ -12,7 +12,7 @@ from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 
 from ..core import db
 from ..core.timeutils import utcnow
-from .demo_dispatch import MODE, Buy, PositiveID, PositiveNumber, _order
+from .demo_dispatch import MODE, Leverage, OpenOrder, PositiveID, PositiveNumber, Sell, _order
 from .storage import transaction
 
 
@@ -34,8 +34,9 @@ class _OpenedPosition(BaseModel):
 
 class _Asset(BaseModel):
     instrumentId: PositiveID
-    leverage: Literal[1]
-    side: Literal["long"]
+    leverage: Leverage
+    side: Literal["long", "short"]
+    settlementType: str | None = None
 
 
 class _OpenReport(BaseModel):
@@ -44,7 +45,7 @@ class _OpenReport(BaseModel):
     referenceId: UUID | None = None
     status: _Status
     action: Literal["open"]
-    transaction: Literal["buy"]
+    transaction: Literal["buy", "sellShort"]
     asset: _Asset
     requestedAmount: PositiveNumber
     positionExecutions: list[_OpenedPosition] = Field(max_length=1)
@@ -109,14 +110,21 @@ class EtoroDemoLookup:
         order = _order.validate_python(json.loads(row[0])["order"])
         known_id = int(row[1]) if row[1] else None
         try:
-            if isinstance(order, Buy):
+            if isinstance(order, OpenOrder):
                 raw = self._get("/api/v2/trading/info/demo/orders:lookup",
                                 params={"referenceId": str(reference)})
+                if raw is None and known_id is not None:
+                    raw = self._get("/api/v2/trading/info/demo/orders:lookup", params={"orderId": known_id})
                 if raw is None:
                     return None
                 open_report = _OpenReport.model_validate_json(raw)
+                short = isinstance(order, Sell)
                 if (open_report.status.id != 3 or open_report.accountId != self._account_id
                         or open_report.asset.instrumentId != order.instrument_id
+                        or open_report.transaction != ("sellShort" if short else "buy")
+                        or open_report.asset.side != ("short" if short else "long")
+                        or open_report.asset.leverage != (order.leverage or 1)
+                        or (order.settlement is not None and open_report.asset.settlementType != order.settlement)
                         or open_report.requestedAmount != order.usd
                         or open_report.referenceId not in (None, reference)
                         or known_id not in (None, open_report.orderId)

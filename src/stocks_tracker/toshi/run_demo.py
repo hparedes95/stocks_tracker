@@ -1,6 +1,7 @@
 """Entrada de systemd y controles locales para eToro Demo."""
 
 import argparse
+import json
 import sys
 from contextlib import contextmanager
 
@@ -66,6 +67,8 @@ def main() -> int:
                 print(f"TOSHI_DEMO_GATEWAY_COST_RESERVE_PCT={policy.cost_reserve_pct}")
             else:
                 print(f"TOSHI_DEMO_MAX_USD={policy.gateway_cap_usd:.2f}")
+            if policy.trade_options:
+                print("TOSHI_DEMO_PRODUCTS=" + json.dumps(policy.gateway_products, separators=(",", ":")))
             return 0
         if args.check:
             return _report_check(configured_cycle().preflight_problem(), "conexiones de lectura verificadas")

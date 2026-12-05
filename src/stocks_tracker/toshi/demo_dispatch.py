@@ -21,6 +21,7 @@ MODE = "toshi_etoro_demo"
 ROUTE = "/toshi/demo/orders"
 PositiveNumber = Annotated[float, Field(gt=0, allow_inf_nan=False, strict=True)]
 PositiveID = Annotated[int, Field(gt=0, le=2**53 - 1, strict=True)]
+Leverage = Annotated[int, Field(gt=0, le=2**31 - 1, strict=True)]
 
 
 class _Order(BaseModel):
@@ -30,11 +31,28 @@ class _Order(BaseModel):
     instrument_id: Annotated[int, Field(gt=0, le=2**31 - 1, strict=True)]
 
 
-class Buy(_Order):
-    action: Literal["BUY"] = "BUY"
+class OpenOrder(_Order):
     usd: PositiveNumber
     stop_loss: PositiveNumber
     take_profit: PositiveNumber
+    leverage: Leverage | None = None
+    settlement: Literal["real", "cfd"] | None = None
+    cost_limit_usd: PositiveNumber | None = None
+
+    @model_validator(mode="after")
+    def check_product(self) -> OpenOrder:
+        fields = (self.leverage, self.settlement, self.cost_limit_usd)
+        if None in fields and fields != (None, None, None):
+            raise ValueError("El producto requiere liquidación, multiplicador y límite de costes")
+        if self.settlement == "real" and self.leverage != 1:
+            raise ValueError("Solo se admite contado a x1")
+        if not math.isfinite(self.usd * (self.leverage or 1)):
+            raise ValueError("La exposición debe ser finita")
+        return self
+
+
+class Buy(OpenOrder):
+    action: Literal["BUY"] = "BUY"
 
     @model_validator(mode="after")
     def check_protection(self) -> Buy:
@@ -43,13 +61,26 @@ class Buy(_Order):
         return self
 
 
+class Sell(OpenOrder):
+    action: Literal["SELL"] = "SELL"
+    leverage: Leverage
+    settlement: Literal["cfd"] = "cfd"
+
+    @model_validator(mode="after")
+    def check_protection(self) -> Sell:
+        if self.stop_loss <= self.take_profit:
+            raise ValueError("El stop del corto debe quedar por encima del objetivo")
+        return self
+
+
 class Close(_Order):
     action: Literal["CLOSE"] = "CLOSE"
     position_id: PositiveID
     units: PositiveNumber
+    position_side: Literal["short"] | None = None
 
 
-_order = TypeAdapter(Annotated[Buy | Close, Field(discriminator="action")])
+_order = TypeAdapter(Annotated[Buy | Sell | Close, Field(discriminator="action")])
 
 
 class Acknowledgement(BaseModel):
@@ -79,8 +110,8 @@ class OpenClawDemo:
         self._headers = {"Authorization": f"Bearer {bearer}"}
         self._loopback = loopback
 
-    def _request(self, method, **kwargs):
-        options = dict(headers=self._headers, timeout=(3, 10), allow_redirects=False, **kwargs)
+    def _request(self, method, *, timeout=(3, 10), **kwargs):
+        options = dict(headers=self._headers, timeout=timeout, allow_redirects=False, **kwargs)
         if self._loopback:
             with requests.Session() as session:
                 session.trust_env = False
@@ -95,6 +126,7 @@ class OpenClawDemo:
         usd: float | None = None, *, require_write: bool = False,
         account_risk_pct: float | None = None, cost_reserve_usd: float | None = None,
         cost_reserve_pct: float | None = None,
+        products: dict[str, dict[str, dict[str, list[int]]]] | None = None,
     ) -> str | None:
         try:
             response = self._request("get")
@@ -128,6 +160,8 @@ class OpenClawDemo:
                     or any(instruments.get(str(instrument)) not in ("real", "cfd")
                            for instrument in (instrument_ids or ()))):
                 return "faltan instrumentos autorizados en OpenClaw"
+            if products is not None and data.get("products", {}) != products:
+                return "los productos o los multiplicadores del Gateway no coinciden con la política Demo"
         except requests.RequestException:
             return "no se pudo conectar al Gateway de OpenClaw"
         except (ValueError, TypeError, KeyError, AttributeError):
@@ -135,21 +169,24 @@ class OpenClawDemo:
         return None
 
     def submit(
-        self, order: Buy | Close, reference: UUID, *, expires_at: datetime
+        self, order: Buy | Sell | Close, reference: UUID, *, expires_at: datetime
     ) -> Acknowledgement:
         try:
             response = self._request(
                 "post",
+                timeout=(3, 20) if isinstance(order, OpenOrder) and order.leverage is not None else (3, 10),
                 json={
                     "reference_id": str(reference),
                     "expires_at": expires_at.replace(tzinfo=UTC).isoformat(),
-                    **order.model_dump(),
+                    **order.model_dump(exclude_none=True),
                 },
             )
-            if response.status_code == 409 and isinstance(order, Buy) and json.loads(response.content) == {
-                "account": "demo", "reference_id": str(reference), "error": "account_risk_rejected",
-            }:
-                raise DispatchRefused("El Gateway bloqueó la compra antes de enviarla")
+            if response.status_code == 409 and isinstance(order, OpenOrder):
+                refusal = json.loads(response.content)
+                for code, reason in (("account_risk_rejected", "account_risk"),
+                                     ("product_unavailable", "product_unavailable")):
+                    if refusal == {"account": "demo", "reference_id": str(reference), "error": code}:
+                        raise DispatchRefused(reason)
             if response.status_code not in {200, 202}:
                 raise DispatchUncertain("Respuesta no concluyente del Gateway")
             receipt = Acknowledgement.model_validate_json(response.content)
@@ -161,17 +198,18 @@ class OpenClawDemo:
 
 
 def enqueue(
-    intent_id: str, order: Buy | Close, *, expires_at: datetime, ticker: str | None = None,
+    intent_id: str, order: Buy | Sell | Close, *, expires_at: datetime, ticker: str | None = None,
     cost_reserve_usd: float | None = None,
 ) -> UUID:
     """Persiste la intención aprobada. Su identidad no cambia al volver a procesarla."""
     if not intent_id.strip() or expires_at.tzinfo is not None or expires_at <= utcnow():
         raise ValueError("La intención requiere identidad y vigencia")
     reference = uuid5(NAMESPACE_URL, f"{MODE}:{intent_id}")
-    payload = {"order": order.model_dump(), "expires_at": expires_at.isoformat()}
+    payload = {"order": order.model_dump(exclude_none=True), "expires_at": expires_at.isoformat()}
     if cost_reserve_usd is not None:
         payload["cost_reserve_usd"] = cost_reserve_usd
-    side = "buy" if isinstance(order, Buy) else "sell"
+    buys = isinstance(order, Buy) or (isinstance(order, Close) and order.position_side == "short")
+    side = "buy" if buys else "sell"
     with db.connect() as conn:
         saved = conn.execute("""
             INSERT INTO orders (client_order_id, intent_id, mode, broker, ticker, side, order_type,
@@ -241,13 +279,13 @@ def dispatch(reference: UUID, gateway: OpenClawDemo, *, stop_file=None) -> str:
         return "stopped"
     try:
         receipt = gateway.submit(order, reference, expires_at=expires_at)
-    except DispatchRefused:
+    except DispatchRefused as exc:
         with db.connect() as conn:
             conn.execute("""
-                UPDATE orders SET status = 'cancelled', updated_at = ?, reject_reason = 'account_risk'
+                UPDATE orders SET status = 'cancelled', updated_at = ?, reject_reason = ?
                 WHERE mode = ? AND client_order_id = ? AND status = 'claimed'
-            """, [utcnow(), MODE, str(reference)])
-        return "gateway_risk_block"
+            """, [utcnow(), str(exc), MODE, str(reference)])
+        return "gateway_risk_block" if str(exc) == "account_risk" else "gateway_product_block"
     except DispatchUncertain:
         return "uncertain"
     with db.connect() as conn:

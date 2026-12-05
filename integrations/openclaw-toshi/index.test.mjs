@@ -134,6 +134,67 @@ test("account risk sizes against fresh broker equity and rejects before any POST
   assert.deepEqual(calls, ["GET", "POST", "GET", "GET"]);
 });
 
+test("shorts and leveraged longs require eligible Demo products and a cost preview", async () => {
+  const { TOSHI_DEMO_MAX_USD, ...settings } = environment;
+  const env = {
+    ...settings,
+    TOSHI_DEMO_PRODUCTS: '{"101":{"BUY":{"cfd":[2]},"SELL":{"cfd":[2]}}}',
+    TOSHI_DEMO_GATEWAY_MAX_RISK_PCT: "2",
+    TOSHI_DEMO_GATEWAY_COST_RESERVE_USD: "1",
+    TOSHI_DEMO_GATEWAY_COST_RESERVE_PCT: "0",
+  };
+  let cost = 0.1;
+  let credit = 2000;
+  let direction = "SHORT";
+  const orders = [];
+  const transport = async (url, options) => {
+    if (url.endsWith("/eligibility")) {
+      assert.deepEqual(JSON.parse(options.body), { instrumentIds: [101], currency: "USD" });
+      return { status: 200, json: async () => ({ currency: "USD", eligibilities: [{
+        instrumentId: 101, minPositionExposure: 10, allowOpenPosition: true, allowClosePosition: true,
+        allowedOrderQuantityType: "Both", leverageConfigs: [{
+          direction, settlementType: "CFD", isPotential: false, allowStopLossTakeProfit: true,
+          leverageValues: [2], minPositionAmount: 10,
+        }],
+      }] }) };
+    }
+    if (url.endsWith("/costs")) {
+      assert.equal(JSON.parse(options.body).leverage, 2);
+      return { status: 200, json: async () => ({ instrumentId: 101, costs: [{ currency: "USD", value: cost }] }) };
+    }
+    if (url.endsWith("/pnl")) {
+      return { status: 200, json: async () => ({ clientPortfolio: {
+        credit, positions: [], orders: [], ordersForOpen: [], ordersForClose: [],
+      } }) };
+    }
+    assert.equal(url, "https://public-api.etoro.com/api/v3/trading/execution/demo/orders");
+    assert.equal(options.headers["x-request-id"], reference);
+    orders.push(JSON.parse(options.body));
+    return { status: 202, json: async () => ({ referenceId: reference, orderId: 42 }) };
+  };
+  const short = { ...purchase(), action: "SELL", leverage: 2, settlement: "cfd",
+    cost_limit_usd: 0.5, stop_loss: 103, take_profit: 95 };
+  assert.equal((await invoke(transport, short, environment)).status, 400);
+  assert.equal((await invoke(transport, { ...short, leverage: 3 }, env)).status, 400);
+  assert.equal((await invoke(transport, short, env)).status, 202);
+  assert.deepEqual(orders[0], {
+    action: "open", transaction: "sellShort", instrumentId: 101, settlementType: "cfd", orderType: "mkt",
+    leverage: 2, amount: 10, orderCurrency: "usd", stopLossRate: 103, takeProfitRate: 95,
+  });
+  credit = 900; // x2 exposes 20 USD, above the 18 USD ceiling even though the margin is 10 USD.
+  assert.equal((await invoke(transport, short, env)).body.error, "account_risk_rejected");
+  credit = 2000;
+  cost = 0.6;
+  assert.equal((await invoke(transport, short, env)).body.error, "product_unavailable");
+  cost = 0.1;
+  direction = "LONG";
+  assert.equal((await invoke(transport, short, env)).body.error, "product_unavailable");
+  const long = { ...short, action: "BUY", stop_loss: 97, take_profit: 105 };
+  assert.equal((await invoke(transport, long, env)).status, 202);
+  assert.equal(orders[1].transaction, "buy");
+  assert.equal(orders.length, 2);
+});
+
 test("close sends explicit units and rejects a different position in the acknowledgement", async () => {
   const { account, instrument_id, reference_id, expires_at } = purchase();
   const order = { account, action: "CLOSE", instrument_id, reference_id, expires_at,
@@ -146,6 +207,7 @@ test("close sends explicit units and rejects a different position in the acknowl
     }) };
   };
   assert.equal((await invoke(transport(123), order)).status, 202);
+  assert.equal((await invoke(transport(123), { ...order, position_side: "short" })).status, 202);
   assert.equal((await invoke(transport(999), order)).status, 502);
 });
 
