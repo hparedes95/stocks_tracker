@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / 'reports/design-qa'
 URL = 'http://127.0.0.1:8517'
 ROUTES = (
-    ('Asesor de acciones', 'advisor'), ('Predicción y escenarios', 'prediction'),
+    ('Asesor de acciones', 'advisor'), ('Predicción y escenarios', 'prediction'), ('Toshi', 'toshi'),
     ('Qué se mueve hoy', 'market'), ('Sectores y rotación', 'sectors'),
     ('Oportunidades', 'opportunities'), ('Ficha de valor', 'security'),
     ('Macro y riesgo', 'macro'), ('Validación de señales', 'validation'),

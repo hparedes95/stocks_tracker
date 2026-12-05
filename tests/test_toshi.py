@@ -1,0 +1,893 @@
+"""Ciclo simulado sobre el almacén migrado y el proveedor existente."""
+
+from __future__ import annotations
+
+import json
+import sys
+from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import pandas as pd
+import pytest
+import requests
+from streamlit.testing.v1 import AppTest
+
+from stocks_tracker.core import db
+from stocks_tracker.core.config import project_root
+from stocks_tracker.providers import yfinance_provider as yahoo
+from stocks_tracker.toshi import (
+    demo_cycle,
+    demo_dispatch,
+    demo_lookup,
+    demo_market,
+    engine,
+    run_demo,
+)
+
+NOW = datetime(2026, 12, 4, 12)
+BTC = "BTC-USD"
+
+
+@pytest.fixture
+def warehouse(tmp_path, monkeypatch):
+    path = tmp_path / "tracker.duckdb"
+    monkeypatch.setattr(db, "get_settings", lambda: SimpleNamespace(warehouse_path=path))
+    db.migrate()
+    return path
+
+
+def cycle(minutes, price, *, bar_minutes=None):
+    now = NOW + timedelta(minutes=minutes)
+    bar = NOW + timedelta(minutes=minutes if bar_minutes is None else bar_minutes)
+    quotes = pd.DataFrame([{
+        "ticker": BTC, "source": "yfinance", "price": price,
+        "bar_closed_at": bar.replace(tzinfo=UTC),
+    }])
+    return engine.run_cycle(quotes, now=now)
+
+
+def test_lifecycle_reopens_database_between_cycles_and_deducts_costs(warehouse):
+    assert cycle(0, 100) == "DISABLED"
+    engine.set_state("RUNNING")
+    cycle(0, 100)
+    cycle(5, 101)
+    cycle(5, 101)
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT status FROM orders").fetchall() == [("queued",)]
+        assert conn.execute("SELECT count(*) FROM fills").fetchone() == (0,)
+
+    cycle(10, 102)
+    cycle(15, 98)
+    cycle(20, 97)
+    cycle(20, 97)
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT side, status FROM orders ORDER BY filled_at").fetchall() == [
+            ("buy", "filled"), ("sell", "filled"),
+        ]
+        assert conn.execute("SELECT count(*) FROM bot_positions").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM fills").fetchone() == (2,)
+        gross_exit = engine.NOTIONAL / 102 * 97
+        assert engine.cash_balance(conn) == pytest.approx(
+            engine.INITIAL_CASH - engine.NOTIONAL + gross_exit
+            - (engine.NOTIONAL + gross_exit) * engine.FEE_RATE
+        )
+        assert conn.execute("""
+            SELECT reason_code FROM decision_log WHERE decision = 'CLOSE'
+        """).fetchall() == [("stop_loss",)]
+
+
+def test_stale_future_and_repeated_bars_never_create_orders(warehouse):
+    engine.set_state("RUNNING")
+    cycle(0, 100)
+    cycle(10, 110, bar_minutes=4)
+    cycle(11, 120, bar_minutes=12)
+    cycle(12, 200, bar_minutes=0)
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT closed_at, price FROM toshi_last_bar").fetchall() == [(NOW, 100)]
+        assert conn.execute("SELECT count(*) FROM orders").fetchone() == (0,)
+
+
+def test_pending_order_expires_without_a_fresh_following_bar(warehouse):
+    engine.set_state("RUNNING")
+    cycle(0, 100)
+    cycle(5, 110)
+    cycle(10, 110, bar_minutes=5)
+    cycle(16, 110, bar_minutes=5)
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT status FROM orders").fetchall() == [("expired",)]
+        assert conn.execute("SELECT count(*) FROM fills").fetchone() == (0,)
+
+
+def test_dashboard_emergency_stop_cancels_queue_and_survives_restart(warehouse):
+    page = AppTest.from_file(str(project_root() / "src/stocks_tracker/app/pages/16_toshi.py")).run()
+    assert not page.exception
+    assert any("Aún no hay ciclos registrados" in caption.value for caption in page.caption)
+    next(button for button in page.button if button.label == "Activar simulación").click().run()
+    assert not page.exception
+    assert next(metric for metric in page.metric if metric.label == "Estado").value == "Habilitado"
+    cycle(0, 100)
+    cycle(5, 110)
+    page.run()
+    assert not page.exception
+    assert any("Ciclos registrados · 2" in caption.value for caption in page.caption)
+    assert page.dataframe[2].value["Decisión"].tolist().count("HOLD") == 3
+    next(button for button in page.button if button.label == "Parada de emergencia").click().run()
+    assert not page.exception
+    assert next(metric for metric in page.metric if metric.label == "Estado").value == "Parada de emergencia"
+    assert cycle(10, 120) == "HALTED"
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT status FROM orders").fetchall() == [("cancelled",)]
+        assert conn.execute("SELECT count(*) FROM fills").fetchone() == (0,)
+
+
+def test_yahoo_quote_keeps_arrival_and_completed_bar_times_distinct(monkeypatch):
+    periods = pd.date_range(NOW - timedelta(minutes=1), periods=2, freq="min", tz="UTC")
+    raw = pd.DataFrame({"Close": [100.0, 120.0]}, index=periods)
+    monkeypatch.setattr(yahoo, "_import_yfinance", lambda: SimpleNamespace(download=lambda **_: raw))
+    monkeypatch.setattr(yahoo, "utcnow", lambda: pd.Timestamp(NOW + timedelta(seconds=30)))
+
+    provider = yahoo.YFinanceProvider()
+    formal = provider.fetch_quotes([BTC], closed_only=True).iloc[0]
+    latest = provider.fetch_quotes([BTC]).iloc[0]
+    assert formal.price == 100
+    assert formal.bar_closed_at == periods[1]
+    assert latest.price == 120
+    assert latest.bar_closed_at == periods[1] + timedelta(minutes=1)
+    assert latest.as_of == formal.as_of
+
+
+@pytest.mark.parametrize("reply", ["accepted", "timeout", "wrong_reference", "redirect"])
+def test_demo_dispatch_claims_before_request_and_never_resends(warehouse, monkeypatch, reply):
+    monkeypatch.setattr(demo_dispatch, "utcnow", lambda: NOW)
+    gateway = demo_dispatch.OpenClawDemo("https://gateway.example", "fixture")
+    order = demo_dispatch.Buy(instrument_id=123, usd=10, stop_loss=95, take_profit=105)
+    later = NOW + timedelta(minutes=5)
+    reference = demo_dispatch.enqueue("signal-one", order, expires_at=later)
+    assert demo_dispatch.enqueue("signal-one", order, expires_at=later) == reference
+    with pytest.raises(ValueError, match="otro contenido"):
+        demo_dispatch.enqueue("signal-one", order, expires_at=later + timedelta(minutes=1))
+    other = demo_dispatch.enqueue("signal-two", order, expires_at=later)
+
+    def send(url, *, json: dict, allow_redirects, **_):
+        assert url == "https://gateway.example/toshi/demo/orders"
+        assert not allow_redirects
+        assert json["reference_id"] == str(reference)
+        assert json["account"] == "demo"
+        assert json["expires_at"] == "2026-12-04T12:05:00+00:00"
+        with db.connect(read_only=True) as conn:
+            assert conn.execute(
+                "SELECT status FROM orders WHERE client_order_id = ?", [str(reference)],
+            ).fetchone() == ("claimed",)
+        calls.append(url)
+        if reply == "timeout":
+            raise requests.Timeout
+        return SimpleNamespace(
+            status_code=307 if reply == "redirect" else 202,
+            content=encode_receipt(reference if reply != "wrong_reference" else other),
+        )
+
+    def encode_receipt(ref):
+        return json.dumps({
+            "account": "demo", "reference_id": str(ref), "broker_order_id": 42,
+        }).encode()
+
+    calls = []
+    monkeypatch.setattr(demo_dispatch.requests, "post", send)
+    assert demo_dispatch.dispatch(reference, gateway) == "blocked"
+    assert not calls
+    with db.connect() as conn:
+        conn.execute("INSERT INTO bot_state (mode, state) VALUES (?, 'RUNNING')",
+                     [demo_dispatch.MODE])
+
+    expected = "acknowledged" if reply == "accepted" else "uncertain"
+    assert demo_dispatch.dispatch(reference, gateway) == expected
+    assert demo_dispatch.dispatch(reference, gateway) == "not_queued"
+    assert demo_dispatch.dispatch(other, gateway) == "blocked"
+    assert len(calls) == 1
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT count(*) FROM fills").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM bot_positions").fetchone() == (0,)
+
+
+def test_demo_order_expires_before_dispatch(warehouse, monkeypatch):
+    monkeypatch.setattr(demo_dispatch, "utcnow", lambda: NOW)
+    order = demo_dispatch.Close(instrument_id=123, position_id=10, units=0.005)
+    reference = demo_dispatch.enqueue("close-position", order, expires_at=NOW + timedelta(seconds=1))
+    monkeypatch.setattr(demo_dispatch, "utcnow", lambda: NOW + timedelta(seconds=1))
+    gateway = demo_dispatch.OpenClawDemo("https://gateway.example", "fixture")
+    assert demo_dispatch.dispatch(reference, gateway) == "expired"
+
+
+@pytest.mark.parametrize("kind", ["open", "close"])
+def test_demo_reconciliation_persists_only_a_complete_fill_once(warehouse, monkeypatch, kind):
+    monkeypatch.setattr(demo_dispatch, "utcnow", lambda: NOW)
+    monkeypatch.setattr(demo_lookup, "utcnow", lambda: NOW + timedelta(minutes=2))
+    order = (
+        demo_dispatch.Buy(instrument_id=123, usd=10, stop_loss=95, take_profit=105)
+        if kind == "open" else demo_dispatch.Close(instrument_id=123, position_id=10, units=0.1)
+    )
+    reference = demo_dispatch.enqueue("lookup-fixture", order, expires_at=NOW + timedelta(minutes=5))
+    with db.connect() as conn:
+        conn.execute("UPDATE orders SET status = 'claimed', submitted_at = ? WHERE client_order_id = ?",
+                     [NOW, str(reference)])
+
+    lookup = demo_lookup.EtoroDemoLookup("fixture-app", "fixture-user", account_id=1234, customer_id=44)
+    stamp = "2026-12-04T12:01:00Z"
+    expected_path = (
+        "/api/v2/trading/info/demo/orders:lookup"
+        if kind == "open" else "/api/v1/trading/info/demo/close-orders/42"
+    )
+    report = {
+        "accountId": 1234, "orderId": 42, "status": {"id": 3},
+        "action": "open", "transaction": "buy", "requestedAmount": 10,
+        "asset": {"instrumentId": 123, "leverage": 1, "side": "long"},
+        "positionExecutions": [{"positionId": 10, "openingData": {
+            "orderId": 42, "executionTime": stamp, "units": 0.1, "avgPrice": 100,
+        }}],
+    } if kind == "open" else {
+        "CID": 44, "orderID": 42, "statusID": 3, "instrumentID": 123,
+        "positions": [{"positionID": 10, "occurred": stamp, "units": 0.1, "rate": 101}],
+    }
+
+    def get(url, *, params, allow_redirects, **_):
+        assert url == "https://public-api.etoro.com" + expected_path
+        assert allow_redirects is False
+        assert params == ({"referenceId": str(reference)} if kind == "open" else None)
+        return SimpleNamespace(status_code=200, content=json.dumps(report).encode())
+
+    monkeypatch.setattr(demo_lookup.requests, "get", get)
+    if kind == "close":
+        assert lookup.inspect(reference) is None  # No broker ID to look up.
+        with db.connect() as conn:
+            conn.execute("UPDATE orders SET broker_order_id = '42' WHERE client_order_id = ?",
+                         [str(reference)])
+    result = lookup.inspect(reference)
+    assert result is not None
+    assert (result.broker_order_id, result.position_id, result.units) == (42, 10, 0.1)
+    if kind == "open":
+        report["status"]["id"] = 5
+    else:
+        report["positions"][0]["units"] = 0.01
+    assert not lookup.reconcile(reference)
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT status FROM orders").fetchall() == [("claimed",)]
+        assert conn.execute("SELECT count(*) FROM fills").fetchone() == (0,)
+
+    if kind == "open":
+        report["status"]["id"] = 3
+    else:
+        report["positions"][0]["units"] = 0.1
+    assert lookup.reconcile(reference)
+    assert not lookup.reconcile(reference)
+    assert demo_dispatch.enqueue("lookup-fixture", order, expires_at=NOW + timedelta(minutes=5)) == reference
+    with db.connect(read_only=True) as conn:
+        saved, = conn.execute("SELECT status, broker_order_id, raw FROM orders").fetchall()
+        assert saved[:2] == ("filled", "42")
+        assert json.loads(saved[2])["verified_fill"]["position_id"] == 10
+        assert conn.execute("SELECT qty, commission FROM fills").fetchall() == [(0.1, None)]
+
+
+@pytest.mark.parametrize("block", [None, "cash", "budget", "foreign", "portfolio", "stale", "stale_recovered",
+    "slow_quotes", "stop", "daily_loss", "drawdown", "position", "trade_risk", "daily_loss_headroom",
+])
+def test_demo_automatic_cycle_with_reconciliation(warehouse, tmp_path, monkeypatch, block):
+    clock = SimpleNamespace(now=NOW, price=100, sent=[], present=False, confirm=False,
+                            quote_reads=0, portfolio_reads=0, elapsed=0)
+    events = []
+    waits = []
+
+    def wait(seconds):
+        waits.append(seconds)
+        clock.elapsed += seconds
+
+    monkeypatch.setattr(demo_cycle, "emit", lambda event, **data: events.append((event, data)))
+    monkeypatch.setattr(demo_cycle, "sleep", wait)
+    monkeypatch.setattr(demo_cycle, "monotonic", lambda: clock.elapsed)
+    for module in (demo_cycle, demo_dispatch, demo_lookup):
+        monkeypatch.setattr(module, "utcnow", lambda: clock.now)
+
+    instruments = {BTC: 101, "ETH-USD": 202}
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments=instruments, order_usd=10,
+        cost_reserve_usd=1, daily_budget_usd=11, total_budget_usd=22,
+        experimental_capital_usd=1000, max_position_pct=1 if block == "position" else 10,
+        max_risk_per_trade_pct=1 if block == "trade_risk" else 5,
+        max_daily_loss_pct=10 if block == "drawdown" else 2,
+        max_drawdown_pct=2 if block == "drawdown" else 10,
+        stop_file=tmp_path / "STOP",
+    )
+    demo_cycle.set_state("RUNNING", policy=policy)
+    if block == "budget":
+        old = demo_dispatch.Buy(instrument_id=101, usd=10, stop_loss=95, take_profit=105)
+        ref = demo_dispatch.enqueue("previous-admission", old, expires_at=NOW + timedelta(minutes=5),
+                                    cost_reserve_usd=1)
+        with db.connect() as conn:
+            conn.execute("UPDATE orders SET status = 'rejected', submitted_at = ? WHERE client_order_id = ?",
+                         [NOW, str(ref)])
+    broker = demo_market.EtoroDemoMarket("fixture-app", "fixture-user", account_id=1234, customer_id=44)
+    gateway = demo_dispatch.OpenClawDemo("https://gateway.example", "fixture")
+
+    def get(url, *, params=None, **_):
+        if url.startswith("https://gateway.example"):
+            data = {"account": "demo", "binding": "fixture-pair", "max_usd": 10, "write_enabled": True,
+                    "instruments": {"101": "real", "202": "real"}}
+        elif url.endswith("/demo/pnl"):
+            clock.portfolio_reads += 1
+            if block == "portfolio":
+                return SimpleNamespace(status_code=503)
+            positions = []
+            if clock.present:
+                positions = [{"positionID": 10, "instrumentID": 101, "units": 0.1,
+                             "amount": 10, "unrealizedPnL": {"pnL": clock.price * 0.1 - 10}}]
+            if block == "foreign":
+                positions.append({"positionID": 99, "instrumentID": 101, "units": 0.1})
+            credit = 1 if block == "cash" else 1000
+            if clock.now > NOW:
+                credit = {"daily_loss": 950, "drawdown": 950, "daily_loss_headroom": 985}.get(block, credit)
+            data = {"clientPortfolio": {"credit": credit, "positions": positions,
+                                        "orders": [], "ordersForOpen": [], "ordersForClose": []}}
+        elif url.endswith("/market-data/rates"):
+            assert params == {"instrumentIds": "101,202"}
+            clock.quote_reads += 1
+            if block == "slow_quotes":
+                clock.elapsed += 20
+            sample = (clock.quote_reads - 1) % 6
+            stale = block in {"stale", "slow_quotes"} or (block == "stale_recovered" and sample < 5)
+            stamp = clock.now - timedelta(seconds=74 + 10 * sample) if stale else clock.now
+            data = {"results": [
+                {"instrumentId": index, "quoteType": "realtime", "date": stamp.replace(tzinfo=UTC).isoformat(),
+                 "bid": clock.price, "ask": clock.price} for index in (101, 202)
+            ]}
+        elif url.endswith("/demo/orders:lookup"):
+            assert params == {"referenceId": clock.sent[0]["reference_id"]}
+            if not clock.confirm:
+                return SimpleNamespace(status_code=404)
+            data = {
+                "accountId": 1234, "orderId": 42, "status": {"id": 3},
+                "action": "open", "transaction": "buy", "requestedAmount": 10,
+                "asset": {"instrumentId": 101, "leverage": 1, "side": "long"},
+                "positionExecutions": [{"positionId": 10, "openingData": {
+                    "orderId": 42, "executionTime": "2026-12-04T12:05:01Z", "units": 0.1, "avgPrice": 101,
+                }}],
+            }
+        else:
+            assert url.endswith("/demo/close-orders/43")
+            data = {"CID": 44, "orderID": 43, "statusID": 3, "instrumentID": 101,
+                    "positions": [{"positionID": 10, "occurred": "2026-12-04T12:15:01Z",
+                                   "units": 0.1, "rate": 97}]}
+        return SimpleNamespace(status_code=200, json=lambda: data, content=json.dumps(data).encode())
+
+    def send(url, *, json: dict, **_):
+        assert url == "https://gateway.example/toshi/demo/orders"
+        clock.sent.append(json)
+        if json["action"] == "BUY":
+            raise requests.Timeout
+        assert json["action"] == "CLOSE"
+        assert json["position_id"] == 10
+        assert json["units"] == 0.1
+        data = {"account": "demo", "reference_id": json["reference_id"], "broker_order_id": 43}
+        return SimpleNamespace(status_code=202, content=encode(data))
+
+    def encode(data):
+        return json.dumps(data).encode()
+
+    def candles(tickers, *, closed_only):
+        assert tickers == list(instruments)
+        assert closed_only
+        return pd.DataFrame([
+            {"ticker": BTC, "source": "yfinance", "price": clock.price,
+             "bar_closed_at": clock.now.replace(tzinfo=UTC)}
+        ])
+
+    def runner():
+        return demo_cycle.DemoCycle(policy, gateway, broker, binding="fixture-pair",
+                                    provider=SimpleNamespace(fetch_quotes=candles))
+
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(requests, "post", send)
+    assert runner().run() == {
+        "foreign": "position_mismatch", "portfolio": "broker_data_unavailable", "stale": "broker_data_unavailable",
+        "slow_quotes": "broker_data_unavailable",
+    }.get(block, "hold")
+    if block in {"stale", "stale_recovered"}:
+        assert clock.quote_reads == 6
+        assert waits == [10] * 5
+        event, data = events[-1]
+        assert "74.0 s" in data["initial_quotes"][BTC]
+        assert "74.0 s" in data["initial_quotes"]["ETH-USD"]
+        assert len(data["quote_attempts"]) == 6
+        assert "94.0 s" in data["quote_attempts"][2]["problems"][BTC]
+        if block == "stale":
+            assert event == "toshi.demo_broker_data_unavailable"
+            assert data["reason"] == "quotes"
+            assert "124.0 s" in data["retry_quotes"][BTC]
+            problem = runner().preflight_problem()
+            assert "BTC-USD" in problem and "ETH-USD" in problem and "74.0 s" in problem
+        else:
+            assert event == "toshi.demo_quotes_recovered"
+            assert not data["quote_attempts"][-1]["problems"]
+            assert clock.portfolio_reads == 2
+    elif block == "slow_quotes":
+        assert clock.quote_reads == 3
+        assert waits == [10, 10]
+        assert len(events[-1][1]["quote_attempts"]) == 3
+    elif block == "portfolio":
+        assert not waits and clock.quote_reads == 0
+        assert events == [("toshi.demo_broker_data_unavailable", {"level": "warning", "reason": "portfolio"})]
+    else:
+        assert not waits and clock.quote_reads == 1
+    clock.now += timedelta(minutes=5)
+    clock.price = 101
+    if block == "stop":
+        policy.stop_file.touch()
+    if block not in {None, "stale_recovered"}:
+        assert runner().run() == {
+            "cash": "hold", "budget": "hold", "foreign": "position_mismatch",
+            "stale": "broker_data_unavailable", "portfolio": "broker_data_unavailable", "stop": "stopped",
+            "slow_quotes": "broker_data_unavailable",
+            "daily_loss": "hold", "drawdown": "hold", "position": "hold", "trade_risk": "hold",
+            "daily_loss_headroom": "hold",
+        }[block]
+        assert not clock.sent
+        if block in {"daily_loss", "drawdown", "position", "trade_risk", "daily_loss_headroom"}:
+            expected_reason = block if block == "daily_loss_headroom" else block + "_limit"
+            with db.connect(read_only=True) as conn:
+                assert conn.execute(
+                    "SELECT reason_code FROM decision_log WHERE ticker = ? ORDER BY logged_at DESC LIMIT 1",
+                    [BTC],
+                ).fetchone() == (expected_reason,)
+        return
+
+    assert runner().run() == "uncertain"
+    clock.now += timedelta(minutes=5)
+    assert runner().run() == "awaiting_reconciliation"
+    assert len(clock.sent) == 1
+    clock.confirm = clock.present = True
+    assert runner().run() == "reconciled"
+    clock.now += timedelta(minutes=5)
+    clock.price = 97
+    assert runner().run() == "acknowledged"
+    clock.now += timedelta(minutes=5)
+    clock.present = False
+    demo_cycle.set_state("HALTED")
+    assert runner().run() == "reconciled"
+    assert runner().run() == "stopped"
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT side, ticker FROM fills ORDER BY filled_at").fetchall() == [
+            ("buy", BTC), ("sell", BTC),
+        ]
+
+
+def test_dashboard_halts_demo_and_retains_uncertain_dispatch(warehouse, tmp_path, monkeypatch):
+    monkeypatch.setattr(demo_dispatch, "utcnow", lambda: NOW)
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202},
+        order_usd=10, cost_reserve_usd=1, daily_budget_usd=11, total_budget_usd=22,
+        experimental_capital_usd=1000, max_position_pct=10, max_risk_per_trade_pct=5,
+        max_daily_loss_pct=2, max_drawdown_pct=10, stop_file=tmp_path / "STOP",
+    )
+    demo_cycle.set_state("RUNNING", policy=policy)
+    order = demo_dispatch.Buy(instrument_id=101, usd=10, stop_loss=95, take_profit=105)
+    expires = NOW + timedelta(minutes=5)
+    claimed = demo_dispatch.enqueue("already_sent", order, expires_at=expires)
+    demo_dispatch.enqueue("unsent", order, expires_at=expires)
+    with db.connect() as conn:
+        conn.execute("UPDATE orders SET status = 'claimed' WHERE client_order_id = ?", [str(claimed)])
+    page = AppTest.from_file(str(project_root() / "src/stocks_tracker/app/pages/16_toshi.py")).run()
+    next(button for button in page.button if button.label == "Parada de emergencia Demo").click().run()
+    assert not page.exception
+    with db.connect(read_only=True) as conn:
+        assert engine.get_state(conn) == "DISABLED"
+        assert conn.execute("SELECT state FROM bot_state WHERE mode = ?",
+                            [demo_dispatch.MODE]).fetchone() == ("HALTED",)
+        assert conn.execute("SELECT status FROM orders ORDER BY intent_id").fetchall() == [
+            ("claimed",), ("cancelled",),
+        ]
+
+
+def test_local_gateway_bypasses_proxy_and_rejects_nonlocal_cleartext(monkeypatch):
+    gateway = demo_dispatch.OpenClawDemo("http://127.0.0.1:18789", "fixture")
+    with pytest.raises(ValueError):
+        demo_dispatch.OpenClawDemo("http://gateway.example:18789", "fixture")
+
+    snapshot = {"account": "demo", "binding": "fixture-pair", "max_usd": 10, "write_enabled": True,
+                "instruments": {"101": "real"}}
+
+    def get(session, url, **options):
+        assert not session.trust_env
+        assert url == "http://127.0.0.1:18789/toshi/demo/orders"
+        assert not options["allow_redirects"]
+        return SimpleNamespace(status_code=200, json=lambda: snapshot)
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    assert gateway.ready("fixture-pair", {101}, 10)
+    assert not gateway.ready("another-pair", {101}, 10)
+    assert not gateway.ready("fixture-pair", {101}, 11)
+    snapshot["write_enabled"] = False
+    assert gateway.readiness_problem("fixture-pair", {101}, 10) is None
+    assert not gateway.ready("fixture-pair", {101}, 10)
+    snapshot["max_usd"] = None
+    assert gateway.readiness_problem() is None
+    assert "tope Demo" in gateway.readiness_problem("fixture-pair", {101}, 10)
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_demo_preflight_reports_safe_configuration_locations(tmp_path, monkeypatch, capsys, configured):
+    variables = ("TOSHI_DEMO_POLICY", "TOSHI_DEMO_GATEWAY_SECRET", "TOSHI_ETORO_APP_KEY", "TOSHI_ETORO_USER_KEY")
+    for name in variables:
+        monkeypatch.delenv(name, raising=False)
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("la prevalidación de configuración abrió el almacén o consultó la red")
+
+    monkeypatch.setattr(run_demo.db, "connect", unexpected)
+    monkeypatch.setattr(requests, "get", unexpected)
+    monkeypatch.setattr(sys, "argv", ["run_demo", "--check"])
+    if configured:
+        policy = tmp_path / "policy.json"
+        policy.write_text(json.dumps({
+            "account_id": 1234, "customer_id": 44, "instruments": {BTC: 101, "ETH-USD": 202},
+            "order_usd": 10, "stop_file": str(tmp_path / "STOP"),
+            "private-unexpected-field": "private-fixture-value",
+        }), encoding="utf-8")
+        monkeypatch.setenv(variables[0], str(policy))
+        for name in variables[1:]:
+            monkeypatch.setenv(name, "private-fixture-value")
+
+    assert run_demo.main() == 1
+    log = capsys.readouterr().err
+    expected = ("cost_reserve_usd", "experimental_capital_usd", "max_daily_loss_pct") if configured else variables
+    assert all(name in log for name in expected)
+    assert "daily_budget_usd" not in log and "total_budget_usd" not in log
+    assert "private-fixture-value" not in log
+    assert "private-unexpected-field" not in log
+
+
+def test_demo_gateway_check_works_without_policy_or_broker_access(monkeypatch, capsys):
+    monkeypatch.delenv("TOSHI_DEMO_POLICY", raising=False)
+    monkeypatch.delenv("TOSHI_ETORO_APP_KEY", raising=False)
+    monkeypatch.delenv("TOSHI_ETORO_USER_KEY", raising=False)
+    monkeypatch.setenv("TOSHI_DEMO_GATEWAY_URL", "https://gateway.example")
+    monkeypatch.setenv("TOSHI_DEMO_GATEWAY_SECRET", "fixture")
+    monkeypatch.setattr(sys, "argv", ["run_demo", "--check-gateway"])
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("--check-gateway must not write or access DuckDB")
+
+    monkeypatch.setattr(run_demo.db, "connect", unexpected)
+    monkeypatch.setattr(requests, "post", unexpected)
+
+    def get(url, **_):
+        assert url == "https://gateway.example/toshi/demo/orders"
+        return SimpleNamespace(status_code=404, content=b"private-error-body")
+
+    monkeypatch.setattr(requests, "get", get)
+    assert run_demo.main() == 1
+    log = capsys.readouterr().err
+    assert "OpenClaw devolvió HTTP 404" in log
+    assert "private-error-body" not in log
+
+
+def test_demo_enable_rejects_a_read_only_gateway(warehouse, tmp_path, monkeypatch, capsys):
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202},
+        order_usd=10, cost_reserve_usd=1, daily_budget_usd=11, total_budget_usd=22,
+        experimental_capital_usd=1000, max_position_pct=10, max_risk_per_trade_pct=5,
+        max_daily_loss_pct=2, max_drawdown_pct=10, stop_file=tmp_path / "STOP",
+    )
+    gateway = demo_dispatch.OpenClawDemo("https://gateway.example", "fixture")
+    preflight = {"account": "demo", "binding": "fixture-pair", "max_usd": 10, "write_enabled": False,
+                 "instruments": {"101": "real", "202": "real"}}
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs:
+                        SimpleNamespace(status_code=200, json=lambda: preflight))
+    runner = demo_cycle.DemoCycle(policy, gateway, None, binding="fixture-pair")
+    monkeypatch.setattr(run_demo, "configured_cycle", lambda: runner)
+    monkeypatch.setattr(run_demo, "_cycle_lock", nullcontext)
+    monkeypatch.setattr(sys, "argv", ["run_demo", "--enable"])
+    assert run_demo.main() == 1
+    assert "modo de solo lectura" in capsys.readouterr().err
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT state FROM bot_state WHERE mode = ?",
+                            [demo_dispatch.MODE]).fetchone() is None
+
+
+@pytest.mark.parametrize("permanent", [False, True])
+def test_demo_loss_limits_latch_and_use_the_last_observation_at_midnight(warehouse, tmp_path, permanent):
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202},
+        order_usd=10, cost_reserve_usd=1, daily_budget_usd=11, total_budget_usd=22,
+        experimental_capital_usd=1000, max_position_pct=10, max_risk_per_trade_pct=5,
+        max_daily_loss_pct=2, max_drawdown_pct=2 if permanent else 10,
+        stop_file=tmp_path / "STOP",
+    )
+    demo_cycle.set_state("RUNNING", policy=policy)
+
+    def evaluate(cash, now):
+        portfolio = demo_market.Portfolio(credit=cash, positions=[], orders=[],
+                                          ordersForOpen=[], ordersForClose=[])
+        cycle = demo_cycle.DemoCycle(policy, None, None, binding="fixture")
+        with demo_cycle.transaction() as conn:
+            return cycle._loss_room(conn, portfolio, now)[0]
+
+    before_midnight = NOW.replace(hour=23, minute=55)
+    assert evaluate(100_000, before_midnight) is None
+    rule = "drawdown_limit" if permanent else "daily_loss_limit"
+    reduced = 99_000 if permanent else 99_970
+    assert evaluate(reduced, before_midnight + timedelta(minutes=5)) == rule
+    assert evaluate(100_000, before_midnight + timedelta(minutes=10)) == rule
+    demo_cycle.set_state("RUNNING", policy=policy)
+    assert evaluate(100_000, before_midnight + timedelta(days=1, minutes=5)) == (
+        "drawdown_limit" if permanent else None
+    )
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("""
+            SELECT equity, pnl_day, drawdown_pct FROM portfolio_snapshots
+            WHERE mode = ? ORDER BY snapshot_at LIMIT 2
+        """, [demo_dispatch.MODE]).fetchall() == [
+            (100_000, 0, 0), (reduced, reduced - 100_000, (100_000 - reduced) / 10),
+        ]
+
+
+def test_demo_equity_uses_broker_investment_and_unrealized_pnl():
+    position = {"positionID": 42, "instrumentID": 101, "units": 0.2, "amount": 25,
+                "unrealizedPnL": {"pnL": -3}}
+    portfolio = demo_market.Portfolio(credit=100, positions=[position], orders=[],
+                                      ordersForOpen=[], ordersForClose=[])
+    assert portfolio.equity == 122
+    portfolio.positions[0].unrealizedPnL = None
+    assert portfolio.equity is None
+
+
+@pytest.mark.parametrize("case", ["no_position", "open_position", "protective_close", "dynamic_position"])
+def test_demo_chooses_the_strongest_after_spread_even_after_repeated_buys(
+    warehouse, tmp_path, case,
+):
+    existing_position = case != "no_position"
+    instruments = {BTC: 101, "ETH-USD": 202}
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments=instruments,
+        order_usd=None if case == "dynamic_position" else 10, min_order_usd=10, cost_reserve_usd=1,
+        experimental_capital_usd=1000, max_position_pct=10, max_risk_per_trade_pct=5,
+        max_daily_loss_pct=3, max_drawdown_pct=10,
+        stop_file=tmp_path / "STOP",
+    )
+    demo_cycle.set_state("RUNNING", policy=policy)
+    rows = []
+    for i in range(5):
+        order_id, position_id = f"history-{i}", i + 30
+        evidence = json.dumps({
+            "order": {"instrument_id": 101, "usd": 10},
+            "verified_fill": {"position_id": position_id},
+            "cost_reserve_usd": 1,
+        })
+        rows.append((f"buy-{order_id}", demo_dispatch.MODE, BTC, "buy", NOW, evidence))
+        if i < 4 or not existing_position:
+            rows.append((f"close-{order_id}", demo_dispatch.MODE, BTC, "sell", NOW, evidence))
+    with db.connect() as conn:
+        conn.executemany("""
+            INSERT INTO orders (client_order_id, mode, ticker, side, submitted_at, raw, status,
+                                filled_qty, filled_avg_price)
+            VALUES (?, ?, ?, ?, ?, ?, 'filled', 0.1, 100)
+        """, rows)
+        conn.executemany("INSERT INTO toshi_demo_last_bar VALUES (?, ?, 100)", [
+            (ticker, NOW - timedelta(minutes=5)) for ticker in instruments
+        ])
+
+    portfolio = demo_market.Portfolio(
+        credit=990 if existing_position else 1000, orders=[], ordersForOpen=[], ordersForClose=[],
+        positions=[{"positionID": 34, "instrumentID": 101, "units": 0.1,
+                    "amount": 10, "unrealizedPnL": {"pnL": 0}}] if existing_position else [],
+    )
+    runner = demo_cycle.DemoCycle(policy, None, None, binding="fixture")
+    btc_price = 96 if case == "protective_close" else 101
+    bars = pd.DataFrame([
+        {"ticker": ticker, "source": "yfinance", "price": price, "bar_closed_at": NOW.replace(tzinfo=UTC)}
+        for ticker, price in ((BTC, btc_price), ("ETH-USD", 101.2))
+    ])
+    quotes = {
+        101: demo_market.Quote(instrumentId=101, quoteType="realtime", date=NOW,
+                               bid=btc_price - 0.9, ask=btc_price),
+        202: demo_market.Quote(instrumentId=202, quoteType="realtime", date=NOW, bid=101.2, ask=101.2),
+    }
+
+    result = runner._evaluate(bars, portfolio, quotes, NOW)
+    expected = [(BTC, "CLOSE"), ("ETH-USD", "HOLD")] if case == "protective_close" else [
+        (BTC, "HOLD"), ("ETH-USD", "BUY"),
+    ]
+    assert (result[0], result[2].action) == next(row for row in expected if row[1] != "HOLD")
+    if case == "dynamic_position":
+        assert result[2].usd == 18
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT ticker, decision FROM decision_log ORDER BY ticker").fetchall() == expected
+
+
+def test_demo_defers_a_buy_if_the_spread_consumes_the_observed_move(warehouse, tmp_path):
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202},
+        order_usd=10, cost_reserve_usd=1, experimental_capital_usd=1000,
+        max_position_pct=10, max_risk_per_trade_pct=5, max_daily_loss_pct=3, max_drawdown_pct=10,
+        stop_file=tmp_path / "STOP",
+    )
+    demo_cycle.set_state("RUNNING", policy=policy)
+    runner = demo_cycle.DemoCycle(policy, None, None, binding="fixture")
+    portfolio = demo_market.Portfolio(credit=1000, positions=[], orders=[], ordersForOpen=[], ordersForClose=[])
+    with db.connect() as conn:
+        conn.execute("INSERT INTO toshi_demo_last_bar VALUES (?, ?, 100)", [BTC, NOW - timedelta(minutes=5)])
+    bars = pd.DataFrame([{
+        "ticker": BTC, "source": "yfinance", "price": 100.6, "bar_closed_at": NOW.replace(tzinfo=UTC),
+    }])
+    quotes = {
+        instrument: demo_market.Quote(instrumentId=instrument, quoteType="realtime",
+                                      date=NOW, bid=100, ask=101)
+        for instrument in (101, 202)
+    }
+    assert runner._evaluate(bars, portfolio, quotes, NOW) == "hold"
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT reason_code FROM decision_log WHERE ticker = ?", [BTC]).fetchone() == (
+            "spread_exceeds_signal",
+        )
+
+
+@pytest.mark.parametrize("action", ["BUY", "SELL"])
+def test_demo_selects_net_cost_leverage_and_reconciles_both_directions(warehouse, tmp_path, monkeypatch, action):
+    short = action == "SELL"
+    clock = SimpleNamespace(now=NOW, price=100, position=False)
+    for module in (demo_cycle, demo_dispatch, demo_lookup):
+        monkeypatch.setattr(module, "utcnow", lambda: clock.now)
+    options = [
+        {"action": action, "settlement": "cfd", "leverage": leverage, "minimum_margin_usd": 10,
+         "minimum_exposure_usd": 10, "stop_loss_pct": 3, "take_profit_pct": 5,
+         "roundtrip_cost_pct": cost, "roundtrip_cost_usd": 0}
+        for leverage, cost in ((1, 0.8), (2, 0.1))
+    ]
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202}, trade_options={BTC: options},
+        min_order_usd=10, cost_reserve_usd=1, capital_basis="demo_equity", max_position_pct=10,
+        max_risk_per_trade_pct=5, max_daily_loss_pct=10, max_drawdown_pct=10, stop_file=tmp_path / "STOP",
+    )
+    assert policy.gateway_products == {"101": {action: {"cfd": [1, 2]}}}
+    demo_cycle.set_state("RUNNING", policy=policy)
+    sent = []
+
+    def get(url, *, params=None, **_):
+        if url.startswith("https://gateway.example"):
+            data = {"account": "demo", "binding": "fixture", "max_usd": None, "write_enabled": True,
+                    "max_risk_pct": 5, "cost_reserve_usd": 1, "cost_reserve_pct": 0,
+                    "instruments": {"101": "real", "202": "real"}, "products": policy.gateway_products}
+        elif url.endswith("/demo/pnl"):
+            positions = [{"positionId": 10, "instrumentId": 101, "units": 0.49,
+                          "amount": 24.5, "unrealizedPnL": {"pnL": 0},
+                          "isBuy": not short, "leverage": 2}] if clock.position else []
+            data = {"clientPortfolio": {"credit": 975.5 if positions else 1000, "positions": positions,
+                                        "orders": [], "ordersForOpen": [], "ordersForClose": []}}
+        elif url.endswith("/market-data/rates"):
+            data = {"results": [{"instrumentId": instrument, "quoteType": "realtime",
+                                 "date": clock.now.isoformat() + "Z", "bid": clock.price, "ask": clock.price}
+                                for instrument in (101, 202)]}
+        elif url.endswith("/demo/orders:lookup"):
+            assert params == {"referenceId": sent[0]["reference_id"]}
+            data = {"accountId": 1234, "orderId": 42, "status": {"id": 3}, "action": "open",
+                    "transaction": "sellShort" if short else "buy", "requestedAmount": 24.5,
+                    "asset": {"instrumentId": 101, "leverage": 2, "side": "short" if short else "long",
+                              "settlementType": "cfd"}, "positionExecutions": [{"positionId": 10, "openingData": {
+                                  "orderId": 42, "executionTime": "2026-12-04T12:05:01Z",
+                                  "units": 0.49, "avgPrice": 99 if short else 101,
+                              }}]}
+        else:
+            assert url.endswith("/demo/close-orders/43")
+            data = {"CID": 44, "orderID": 43, "statusID": 3, "instrumentID": 101,
+                    "positions": [{"positionID": 10, "occurred": "2026-12-04T12:15:01Z",
+                                   "units": 0.49, "rate": clock.price}]}
+        return SimpleNamespace(status_code=200, json=lambda: data, content=json.dumps(data).encode())
+
+    def post(url, *, json: dict, **_):
+        assert url == "https://gateway.example/toshi/demo/orders"
+        sent.append(json)
+        receipt = {"account": "demo", "reference_id": json["reference_id"], "broker_order_id": 41 + len(sent)}
+        return SimpleNamespace(status_code=202, content=encode(receipt))
+
+    def encode(data):
+        return json.dumps(data).encode()
+
+    def candles(_tickers, *, closed_only):
+        assert closed_only
+        return pd.DataFrame([{"ticker": BTC, "source": "yfinance", "price": clock.price,
+                              "bar_closed_at": clock.now.replace(tzinfo=UTC)}])
+
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(requests, "post", post)
+    gateway = demo_dispatch.OpenClawDemo("https://gateway.example", "fixture")
+    broker = demo_market.EtoroDemoMarket("fixture-app", "fixture-user", account_id=1234, customer_id=44)
+    runner = demo_cycle.DemoCycle(policy, gateway, broker, binding="fixture",
+                                  provider=SimpleNamespace(fetch_quotes=candles))
+    assert runner.run() == "hold"
+    clock.now += timedelta(minutes=5)
+    clock.price = 99 if short else 101
+    assert runner.run() == "acknowledged"
+    opening, = sent
+    assert (opening["action"], opening["usd"], opening["leverage"]) == (action, 24.5, 2)
+    clock.now += timedelta(minutes=5)
+    clock.position = True
+    assert runner.run() == "reconciled"
+    clock.now += timedelta(minutes=5)
+    clock.price = 100.5 if short else 99.5
+    assert runner.run() == "acknowledged"
+    closing = sent[-1]
+    assert (closing["action"], closing["position_id"], closing["units"]) == ("CLOSE", 10, 0.49)
+    assert closing.get("position_side") == ("short" if short else None)
+    clock.now += timedelta(minutes=5)
+    clock.position = False
+    assert runner.run() == "reconciled"
+    with db.connect(read_only=True) as conn:
+        assert demo_cycle._owned(conn) == []
+        assert conn.execute("SELECT side FROM fills ORDER BY filled_at").fetchall() == (
+            [("sell",), ("buy",)] if short else [("buy",), ("sell",)]
+        )
+
+
+@pytest.mark.parametrize(("cash", "daily_room", "drawdown_room", "budget", "expected"), [
+    (80_000, 300, 1500, float("inf"), (119, None)),
+    (30.456, 300, 1500, float("inf"), (29.45, None)),
+    (80_000, 30, 1500, float("inf"), (29, None)),
+    (80_000, 300, 50, float("inf"), (48.99, None)),
+    (80_000, 300, 1500, 25, (24, None)),
+    (80_000, 10.99, 1500, float("inf"), (None, "daily_loss_headroom")),
+])
+def test_dynamic_demo_size_uses_remaining_risk_without_a_fixed_order_amount(
+    tmp_path, cash, daily_room, drawdown_room, budget, expected,
+):
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202},
+        min_order_usd=10, cost_reserve_usd=1,
+        experimental_capital_usd=6000, max_position_pct=12, max_risk_per_trade_pct=2,
+        max_daily_loss_pct=4, max_drawdown_pct=20, stop_file=tmp_path / "STOP",
+    )
+    positions = [{"positionID": 3, "instrumentID": 101, "units": 1, "amount": 1000,
+                  "unrealizedPnL": {"pnL": 0}}] if cash < 100 else []
+    portfolio = demo_market.Portfolio(credit=cash, positions=positions, orders=[],
+                                      ordersForOpen=[], ordersForClose=[])
+    cycle = demo_cycle.DemoCycle(policy, None, None, binding="fixture")
+    assert policy.gateway_cap_usd == 119
+    assert cycle._size_buy(portfolio, daily_room, drawdown_room, budget) == expected
+
+
+@pytest.mark.parametrize(("balance", "expected"), [(80_000, 1551.45), (20_000, 386.4)])
+def test_demo_equity_mode_resizes_when_the_broker_balance_changes(warehouse, tmp_path, balance, expected):
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202},
+        capital_basis="demo_equity", min_order_usd=10, cost_reserve_usd=2, cost_reserve_pct=3,
+        max_position_pct=12, max_risk_per_trade_pct=2, max_daily_loss_pct=4, max_drawdown_pct=20,
+        stop_file=tmp_path / "STOP",
+    )
+    assert policy.gateway_cap_usd is None
+    demo_cycle.set_state("RUNNING", policy=policy)
+    portfolio = demo_market.Portfolio(credit=balance, positions=[], orders=[], ordersForOpen=[], ordersForClose=[])
+    cycle = demo_cycle.DemoCycle(policy, None, None, binding="fixture")
+    with demo_cycle.transaction() as conn:
+        rule, daily_room, drawdown_room = cycle._loss_room(conn, portfolio, NOW)
+    assert rule is None
+    assert daily_room == balance * 0.04
+    assert drawdown_room == balance * 0.2
+    assert cycle._size_buy(portfolio, daily_room, drawdown_room, float("inf")) == (expected, None)
+
+
+def test_confirmed_gateway_risk_block_is_not_an_uncertain_dispatch(warehouse, monkeypatch):
+    monkeypatch.setattr(demo_dispatch, "utcnow", lambda: NOW)
+    gateway = demo_dispatch.OpenClawDemo("https://gateway.example", "fixture")
+    order = demo_dispatch.Buy(instrument_id=123, usd=10, stop_loss=95, take_profit=105)
+    reference = demo_dispatch.enqueue("blocked-risk", order, expires_at=NOW + timedelta(minutes=5))
+    with db.connect() as conn:
+        conn.execute("INSERT INTO bot_state (mode, state) VALUES (?, 'RUNNING')", [demo_dispatch.MODE])
+
+    def send(*_args, **_kwargs):
+        data = {"account": "demo", "reference_id": str(reference), "error": "account_risk_rejected"}
+        return SimpleNamespace(status_code=409, content=json.dumps(data).encode())
+
+    monkeypatch.setattr(requests, "post", send)
+    assert demo_dispatch.dispatch(reference, gateway) == "gateway_risk_block"
+    assert demo_dispatch.dispatch(reference, gateway) == "not_queued"
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT status, reject_reason FROM orders").fetchall() == [
+            ("cancelled", "account_risk"),
+        ]
