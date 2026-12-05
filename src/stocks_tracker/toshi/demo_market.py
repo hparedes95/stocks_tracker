@@ -1,7 +1,7 @@
 """Lecturas de cartera y cotizaciones para admisión de órdenes Demo."""
 
 import math
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -57,11 +57,16 @@ class Quote(BaseModel):
     bid: PositiveNumber
     ask: PositiveNumber
 
-    def current(self, now: datetime) -> bool:
+    def problem(self, now: datetime) -> str | None:
+        if self.quoteType != "realtime":
+            return "cotización no marcada como tiempo real"
+        if self.bid > self.ask:
+            return "diferencial invertido"
         stamp = self.date.replace(tzinfo=UTC) if self.date.tzinfo is None else self.date
-        age = now.replace(tzinfo=UTC) - stamp
-        return (self.quoteType == "realtime" and self.bid <= self.ask
-                and timedelta(0) <= age <= timedelta(seconds=60))
+        age_seconds = (now.replace(tzinfo=UTC) - stamp).total_seconds()
+        if not 0 <= age_seconds <= 60:
+            return f"antigüedad {age_seconds:.1f} s fuera del intervalo de 0 a 60 s"
+        return None
 
 
 class _QuoteResponse(BaseModel):

@@ -22,6 +22,8 @@ La prueba de conciliación verifica un BUY y un CLOSE con respuestas de prueba d
 
 La prueba del ciclo automático cubre la pérdida del acuse de compra, la recuperación por referencia, el cierre de la posición propia y la conciliación durante una parada. Los casos de efectivo insuficiente, presupuesto agotado, cotización atrasada, una posición ajena y el marcador STOP verifican que el ciclo se abstiene de enviar.
 
+La prueba de recuperación de cotizaciones inicia el ciclo con BTC y ETH a 74 segundos de antigüedad. Comprueba que una segunda lectura válida permite evaluar las señales y que, si las dos lecturas siguen atrasadas, el ciclo registra ambos activos y se abstiene. También comprueba que un fallo en la cartera queda identificado por separado.
+
 Las pruebas con carteras de ejemplo verifican que la pérdida diaria y el drawdown bloquean compras, que el cálculo usa el PnL del bróker y que una caída observada en el primer ciclo UTC se compara con el patrimonio previo. La pérdida diaria permanece bloqueada hasta el siguiente día UTC. El bloqueo por drawdown persiste tras volver a habilitar el motor.
 
 Las pruebas de admisión añaden el tope porcentual por posición y riesgo por operación, el margen de pérdida para una nueva compra y un saldo virtual muy superior al capital aprobado, para verificar la base de los límites.
