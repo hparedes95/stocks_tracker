@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 from datetime import timedelta
+from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 from typing import Annotated
 from uuid import UUID
@@ -36,6 +37,11 @@ MAX_SPREAD = 0.02
 MAX_PRICE_DIVERGENCE = 0.02
 ORDER_LIFETIME = timedelta(seconds=30)
 STRATEGY = "toshi_demo_momentum_after_spread_v2"
+CENT = Decimal("0.01")
+
+
+def _round_nominal(gross: float, cost: float) -> float:
+    return float((Decimal(str(gross)) - Decimal(str(cost))).quantize(CENT, rounding=ROUND_DOWN))
 
 
 class ConfigurationError(ValueError):
@@ -48,7 +54,8 @@ class Policy(BaseModel):
     account_id: PositiveID
     customer_id: PositiveID
     instruments: dict[str, Annotated[int, Field(gt=0, le=2**31 - 1, strict=True)]]
-    order_usd: PositiveNumber
+    order_usd: PositiveNumber | None = None
+    min_order_usd: PositiveNumber | None = None
     cost_reserve_usd: PositiveNumber
     daily_budget_usd: PositiveNumber | None = None
     total_budget_usd: PositiveNumber | None = None
@@ -64,6 +71,10 @@ class Policy(BaseModel):
         if (set(self.instruments) != set(TICKERS)
                 or len(set(self.instruments.values())) != len(TICKERS)):
             raise ValueError("Se requiere un instrumento Demo distinto para BTC y ETH")
+        if self.order_usd is None and self.min_order_usd is None:
+            raise ValueError("El nominal dinámico requiere el mínimo verificado del bróker")
+        if self.order_usd is not None and self.min_order_usd is not None and self.order_usd < self.min_order_usd:
+            raise ValueError("El nominal fijo queda por debajo del mínimo del bróker")
         budgets = [amount for amount in (self.daily_budget_usd, self.total_budget_usd) if amount is not None]
         if any(self.reserve > amount for amount in budgets):
             raise ValueError("El nominal y la reserva deben caber dentro de los presupuestos")
@@ -71,6 +82,8 @@ class Policy(BaseModel):
             raise ValueError("El presupuesto bruto diario no puede superar al total")
         if not self.stop_file.is_absolute() or not self.stop_file.parent.is_dir():
             raise ValueError("STOP debe apuntar a un directorio existente del operador")
+        if self.gateway_cap_usd < self.minimum_nominal:
+            raise ValueError("El importe mínimo y su reserva exceden la política de riesgo")
         return self
 
     @property
@@ -89,16 +102,28 @@ class Policy(BaseModel):
 
     @property
     def reserve(self) -> float:
-        return self.order_usd + self.cost_reserve_usd
-
-    def position_allows(self, broker_equity: float) -> bool:
-        capital = min(self.experimental_capital_usd, broker_equity)
-        return self.reserve <= capital * self.max_position_pct / 100
+        return self.minimum_nominal + self.cost_reserve_usd
 
     @property
-    def trade_risk_allows(self) -> bool:
+    def minimum_nominal(self) -> float:
+        return self.order_usd if self.order_usd is not None else self.min_order_usd
+
+    def position_cap(self, broker_equity: float) -> float:
+        capital = min(self.experimental_capital_usd, broker_equity)
+        return capital * self.max_position_pct / 100
+
+    @property
+    def trade_risk_cap(self) -> float:
         # La reserva cubre el nominal íntegro de una compra x1 y sus costes.
-        return self.reserve <= self.experimental_capital_usd * self.max_risk_per_trade_pct / 100
+        return self.experimental_capital_usd * self.max_risk_per_trade_pct / 100
+
+    @property
+    def gateway_cap_usd(self) -> float:
+        if self.order_usd is not None:
+            return self.order_usd
+        gross = min(self.position_cap(self.experimental_capital_usd), self.trade_risk_cap,
+                    self.experimental_capital_usd * self.max_daily_loss_pct / 100)
+        return _round_nominal(gross, self.cost_reserve_usd)
 
 
 def set_state(state: str, *, policy: Policy | None = None) -> None:
@@ -149,7 +174,7 @@ class DemoCycle:
     def preflight_problem(self, *, require_write: bool = False) -> str | None:
         """Comprueba conexiones Demo con consultas de lectura."""
         gateway_problem = self.gateway.readiness_problem(
-            self.binding, self.ids, self.policy.order_usd, require_write=require_write,
+            self.binding, self.ids, self.policy.gateway_cap_usd, require_write=require_write,
         )
         if gateway_problem is not None:
             return gateway_problem
@@ -159,9 +184,9 @@ class DemoCycle:
         equity = portfolio.equity
         if equity is None or equity <= 0:
             return "eToro Demo no devolvió un patrimonio utilizable para los límites de pérdida"
-        if not self.policy.position_allows(equity):
+        if self.policy.reserve > self.policy.position_cap(equity):
             return "la orden y su reserva superan el límite por posición"
-        if not self.policy.trade_risk_allows:
+        if self.policy.reserve > self.policy.trade_risk_cap:
             return "la orden y su reserva superan el riesgo por operación"
         quotes = self.broker.quotes(self.ids)
         now = utcnow()
@@ -186,7 +211,7 @@ class DemoCycle:
             return "reconciled" if all(reconciled) else "awaiting_reconciliation"
         if state[0] != "RUNNING" or self.policy.stopped:
             return "stopped"
-        if not self.gateway.ready(self.binding, self.ids, self.policy.order_usd):
+        if not self.gateway.ready(self.binding, self.ids, self.policy.gateway_cap_usd):
             return "gateway_unavailable"
 
         try:
@@ -230,9 +255,10 @@ class DemoCycle:
             if any(self.policy.instruments.get(ticker) != row[1] for ticker, row in owned_by_ticker.items()):
                 return "instrument_changed"
 
-            loss_limit = self._loss_limit(conn, portfolio, now)
-            broker_equity = portfolio.equity
-            budget = self._budget_allows(conn, now)
+            loss_limit, daily_room, drawdown_room = self._loss_room(conn, portfolio, now)
+            buy_amount, buy_problem = (None, loss_limit) if loss_limit is not None else self._size_buy(
+                portfolio, daily_room, drawdown_room, self._budget_room(conn, now),
+            )
             candidates = {}
             decisions = {}
             run_id = ulid()
@@ -251,14 +277,9 @@ class DemoCycle:
                     action, reason = "CLOSE", "broker_take_profit"
 
                 if action == "BUY":
-                    if loss_limit is not None:
-                        action, reason = "HOLD", loss_limit
-                    elif not self.policy.position_allows(broker_equity):
-                        action, reason = "HOLD", "position_limit"
-                    elif not self.policy.trade_risk_allows:
-                        action, reason = "HOLD", "trade_risk_limit"
-                    elif (not budget or portfolio.credit < self.policy.reserve
-                            or (rate.ask - rate.bid) / rate.bid > MAX_SPREAD
+                    if buy_problem is not None:
+                        action, reason = "HOLD", buy_problem
+                    elif ((rate.ask - rate.bid) / rate.bid > MAX_SPREAD
                             or abs(rate.ask / bar[1] - 1) > MAX_PRICE_DIVERGENCE
                             or bar[0] + MAX_BAR_AGE <= now):
                         action, reason = "HOLD", "admission_limit"
@@ -268,7 +289,7 @@ class DemoCycle:
                             action, reason = "HOLD", "spread_exceeds_signal"
                         else:
                             candidates[ticker] = (bar[0], Buy(
-                                instrument_id=instrument, usd=self.policy.order_usd,
+                                instrument_id=instrument, usd=buy_amount,
                                 stop_loss=rate.ask * (1 - STOP_LOSS),
                                 take_profit=rate.ask * (1 + TAKE_PROFIT),
                             ), (False, strength))
@@ -310,17 +331,17 @@ class DemoCycle:
         stamp, order, _ = candidates[selected]
         return selected, stamp, order
 
-    def _loss_limit(self, conn, portfolio: Portfolio, now) -> str | None:
+    def _loss_room(self, conn, portfolio: Portfolio, now) -> tuple[str | None, float, float]:
         broker_equity = portfolio.equity
         if broker_equity is None:
-            return "equity_unavailable"
+            return "equity_unavailable", 0.0, 0.0
         peak, baseline, previous_day, previous_rule = conn.execute("""
             SELECT peak_equity, day_start_equity, day_start_date, halt_rule
             FROM bot_state WHERE mode = ?
         """, [MODE]).fetchone()
         today = now.date()
         if previous_day is not None and today < previous_day:
-            return "risk_clock_reversed"
+            return "risk_clock_reversed", 0.0, 0.0
         if previous_day != today or baseline is None:
             latest = conn.execute("""
                 SELECT equity FROM portfolio_snapshots WHERE mode = ? AND snapshot_at < ?
@@ -368,23 +389,40 @@ class DemoCycle:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
         """, [now, MODE, STRATEGY, portfolio.credit, broker_equity, len(portfolio.positions),
               peak, drawdown, broker_equity - baseline, broker_equity - anchor])
-        if rule is not None:
-            return rule
         open_exposure = max(0, broker_equity - portfolio.credit)
-        worst_case = open_exposure + len(portfolio.positions) * self.policy.cost_reserve_usd + self.policy.reserve
-        if day_loss + worst_case > daily_cap:
-            return "daily_loss_headroom"
-        if project_equity - worst_case <= drawdown_floor:
-            return "drawdown_headroom"
-        return None
+        open_reserve = open_exposure + len(portfolio.positions) * self.policy.cost_reserve_usd
+        return rule, daily_cap - day_loss - open_reserve, project_equity - drawdown_floor - open_reserve
 
-    def _budget_allows(self, conn, now) -> bool:
+    def _size_buy(
+        self, portfolio: Portfolio, daily_room: float, drawdown_room: float, gross_budget: float,
+    ) -> tuple[float | None, str | None]:
+        if daily_room < self.policy.reserve:
+            return None, "daily_loss_headroom"
+        if drawdown_room <= self.policy.reserve:
+            return None, "drawdown_headroom"
+        position_cap = self.policy.position_cap(portfolio.equity)
+        if position_cap < self.policy.reserve:
+            return None, "position_limit"
+        if self.policy.trade_risk_cap < self.policy.reserve:
+            return None, "trade_risk_limit"
+        if min(gross_budget, portfolio.credit) < self.policy.reserve:
+            return None, "admission_limit"
+        if self.policy.order_usd is not None:
+            return self.policy.order_usd, None
+        gross = min(daily_room, drawdown_room - float(CENT), position_cap,
+                    self.policy.trade_risk_cap, gross_budget, portfolio.credit)
+        nominal = min(self.policy.gateway_cap_usd, _round_nominal(gross, self.policy.cost_reserve_usd))
+        if nominal < self.policy.minimum_nominal:
+            return None, "below_broker_minimum"
+        return nominal, None
+
+    def _budget_room(self, conn, now) -> float:
         # Presupuesto bruto acumulado. Las ventas, los beneficios y los
         # rechazos no reponen el presupuesto automáticamente.
         daily = self.policy.daily_budget_usd
         cumulative = self.policy.total_budget_usd
         if daily is None and cumulative is None:
-            return True
+            return float("inf")
         day, total = conn.execute("""
             SELECT coalesce(sum(reserved) FILTER (WHERE submitted_at >= date_trunc('day', ?::TIMESTAMP)), 0),
                    coalesce(sum(reserved), 0)
@@ -396,8 +434,8 @@ class DemoCycle:
                   AND status <> 'cancelled'
             )
         """, [now, self.policy.cost_reserve_usd, MODE]).fetchone()
-        return ((daily is None or day + self.policy.reserve <= daily)
-                and (cumulative is None or total + self.policy.reserve <= cumulative))
+        return min(daily - day if daily is not None else float("inf"),
+                   cumulative - total if cumulative is not None else float("inf"))
 
 
 def _require_variables(*names: str) -> None:
@@ -415,22 +453,28 @@ def configured_gateway() -> OpenClawDemo:
         raise ConfigurationError("TOSHI_DEMO_GATEWAY_URL no es una URL base válida") from None
 
 
-def configured_cycle() -> DemoCycle:
+def configured_policy() -> Policy:
     env = os.environ
-    _require_variables("TOSHI_DEMO_POLICY", "TOSHI_DEMO_GATEWAY_SECRET",
-                       "TOSHI_ETORO_APP_KEY", "TOSHI_ETORO_USER_KEY")
+    _require_variables("TOSHI_DEMO_POLICY")
     try:
         config = Path(env["TOSHI_DEMO_POLICY"]).read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         raise ConfigurationError("no se pudo leer el archivo de TOSHI_DEMO_POLICY") from None
     try:
-        policy = Policy.model_validate_json(config)
+        return Policy.model_validate_json(config)
     except ValidationError as exc:
         errors = exc.errors(include_input=False, include_url=False, include_context=False)
         fields = sorted({error["loc"][0] for error in errors
                          if error["loc"] and error["loc"][0] in Policy.model_fields})
         details = "(" + ", ".join(fields) + ")" if fields else "(estructura o límites)"
         raise ConfigurationError(f"la política Demo contiene campos ausentes o inválidos {details}") from None
+
+
+def configured_cycle() -> DemoCycle:
+    env = os.environ
+    _require_variables("TOSHI_DEMO_POLICY", "TOSHI_DEMO_GATEWAY_SECRET",
+                       "TOSHI_ETORO_APP_KEY", "TOSHI_ETORO_USER_KEY")
+    policy = configured_policy()
     bearer = env["TOSHI_DEMO_GATEWAY_SECRET"]
     app, user = env["TOSHI_ETORO_APP_KEY"], env["TOSHI_ETORO_USER_KEY"]
     binding = hmac.new(bearer.encode(), (app + "\0" + user).encode(), hashlib.sha256).hexdigest()

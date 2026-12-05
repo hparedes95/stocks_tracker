@@ -28,7 +28,7 @@ Si el VPS ejecuta una rama local o tiene cambios propios, registrar su revisión
 | `TOSHI_DEMO_GATEWAY_ENABLED=1` | Gateway | Habilita la comprobación autenticada de la ruta |
 | `TOSHI_DEMO_GATEWAY_WRITE_ENABLED=1` | Gateway | Autoriza el POST Demo. Mantener sin definir o en `0` durante las comprobaciones |
 | `TOSHI_DEMO_INSTRUMENTS` | Gateway | Mapa JSON de ID eToro a modo de liquidación aprobado a x1 |
-| `TOSHI_DEMO_MAX_USD` | Gateway | Nominal máximo por compra aprobado por el operador. Se puede omitir en solo lectura |
+| `TOSHI_DEMO_MAX_USD` | Gateway | Tope técnico por compra. En modo dinámico se obtiene con `--print-gateway-cap`. Se puede omitir en solo lectura |
 | `TOSHI_DEMO_POLICY` | Temporizador | Ruta absoluta al JSON privado |
 | `TOSHI_DEMO_GATEWAY_URL` | Temporizador | Opcional. Usa `http://127.0.0.1:18789` por defecto. Se admite HTTPS para otra dirección |
 
@@ -41,7 +41,7 @@ Ejemplo de estructura. Sustituir los IDs de ejemplo por los IDs comprobados y ap
   "account_id": 0,
   "customer_id": 0,
   "instruments": {"BTC-USD": 0, "ETH-USD": 0},
-  "order_usd": 10,
+  "min_order_usd": 10,
   "cost_reserve_usd": 2,
   "experimental_capital_usd": 0,
   "max_position_pct": 0,
@@ -53,6 +53,8 @@ Ejemplo de estructura. Sustituir los IDs de ejemplo por los IDs comprobados y ap
 ```
 
 Usar en `stop_file` la ruta absoluta del marcador operativo existente. La activación y los nuevos envíos se bloquean mientras exista. El módulo nunca quita el marcador. `daily_budget_usd` y `total_budget_usd` son opcionales. Si se usan, limitan el nominal bruto acumulado más una reserva de costes y los cierres no reponen el presupuesto. Con ambos omitidos, el motor evalúa nuevas compras en cada ciclo sujeto al saldo, la señal, la reconciliación y los límites de riesgo. Los valores anteriores son ilustrativos.
+
+Para dimensionar las compras automáticamente, omitir `order_usd` y usar en `min_order_usd` el mínimo común comprobado en USD para los instrumentos elegibles. Si se indica `order_usd`, el motor sigue usando ese importe fijo. En modo dinámico el motor calcula el importe con el saldo verificable y el margen de riesgo restante, descuenta la reserva de costes y redondea hacia abajo al centavo. Se abstiene si el importe resultante queda por debajo del mínimo. La reserva de costes debe cubrir el tamaño máximo calculado. El comando `python -m stocks_tracker.toshi.run_demo --print-gateway-cap` lee la política e imprime el valor de `TOSHI_DEMO_MAX_USD` para el Gateway sin acceder al bróker. Ese tope se deriva de la política por orden. La cuenta fuente y el capital aprobado siguen siendo datos distintos.
 
 Completar `experimental_capital_usd` y los cuatro porcentajes con la política aprobada. Los porcentajes se expresan en puntos porcentuales mayores que cero. La suma del nominal de la orden y su reserva de costes debe caber en el límite por posición y el riesgo por operación. La pérdida máxima de las posiciones abiertas, con su reserva, y la de la nueva compra deben caber dentro del margen restante de pérdida diaria y drawdown. El límite por posición usa el menor entre el capital aprobado y el patrimonio Demo comprobado. El riesgo por operación usa el capital aprobado.
 

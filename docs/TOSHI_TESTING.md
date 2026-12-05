@@ -28,6 +28,8 @@ Las pruebas de admisión añaden el tope porcentual por posición y riesgo por o
 
 Las pruebas con presupuestos brutos omitidos verifican una compra después de más de cuatro admisiones previas, otra compra con una posición propia en el otro activo, y la prioridad de un cierre protector. Una señal cuyo impulso queda por debajo del diferencial registrado mantiene HOLD.
 
+Las pruebas de nominal dinámico verifican el tope derivado de la política, el ajuste por efectivo y margen de pérdidas, el redondeo hacia abajo y la abstención cuando el importe posible queda por debajo del mínimo. Una prueba verifica que el importe calculado llega a la intención BUY.
+
 ## Comparación exploratoria con precios intradía
 
 Se evaluaron 8.466 velas de cinco minutos comunes a BTC y ETH de Yahoo Finance entre el 6 de noviembre y el 5 de diciembre de 2026. La señal usó velas cerradas y el envío hipotético se valoró con la apertura de la siguiente vela. Se compararon umbrales de impulso del 0,3 %, 0,5 % y 0,8 %, y costes hipotéticos de ida y vuelta de 20, 50 y 100 puntos básicos. El tramo final del 30 % terminó en pérdida para las nueve combinaciones. Con un impulso del 0,5 % y coste de 20 puntos básicos, el resultado fue −3,03 USD con 58 cierres simulados y nominal de 10 USD por compra. El estudio supuso costes fijos y ejecución según OHLC. Quedan por medir los diferenciales, comisiones y ejecuciones reales de Demo.
