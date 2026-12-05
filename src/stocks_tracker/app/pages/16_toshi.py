@@ -54,6 +54,11 @@ try:
                    COUNT(*) FILTER (WHERE status = 'filled')
             FROM orders WHERE mode = ?
         """, [demo_dispatch.MODE]).fetchone()
+        demo_performance = db.execute("""
+            SELECT snapshot_at, cash, equity, pnl_total, drawdown_pct
+            FROM portfolio_snapshots WHERE mode = ?
+            ORDER BY snapshot_at DESC LIMIT 1
+        """, [demo_dispatch.MODE]).fetchone()
 except AlmacenOcupado:
     st.warning("Otra tarea está usando la base de datos. Recarga la página para volver a intentar.")
     st.stop()
@@ -104,6 +109,14 @@ with decisions_tab:
 with st.expander("eToro Demo"):
     demo_label = labels[demo_state[0]] if demo_state else "Desactivado"
     st.caption(f"Estado {demo_label} · Órdenes pendientes {demo_pending} · Ejecuciones confirmadas {demo_fills}")
+    if demo_performance and demo_performance[3] is not None:
+        observed_at, demo_cash, demo_equity, demo_pnl, demo_drawdown = demo_performance
+        cash_col, equity_col, pnl_col, drawdown_col = st.columns(4)
+        cash_col.metric("Efectivo Demo", f"{demo_cash:,.2f} USD")
+        equity_col.metric("Patrimonio Demo", f"{demo_equity:,.2f} USD")
+        pnl_col.metric("Resultado acumulado", f"{demo_pnl:+,.2f} USD")
+        drawdown_col.metric("Drawdown", f"{demo_drawdown:.2f} %")
+        st.caption(f"Última lectura de eToro · {observed_at:%Y-%m-%d %H:%M:%S} UTC")
     risk_labels = {"daily_loss_limit": "límite de pérdida diaria", "drawdown_limit": "límite de drawdown"}
     if demo_state and demo_state[1] in risk_labels:
         st.warning(f"Compras bloqueadas por {risk_labels[demo_state[1]]}.")

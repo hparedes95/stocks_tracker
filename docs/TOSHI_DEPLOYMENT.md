@@ -43,8 +43,6 @@ Ejemplo de estructura. Sustituir los IDs de ejemplo por los IDs comprobados y ap
   "instruments": {"BTC-USD": 0, "ETH-USD": 0},
   "order_usd": 10,
   "cost_reserve_usd": 2,
-  "daily_budget_usd": 12,
-  "total_budget_usd": 24,
   "experimental_capital_usd": 0,
   "max_position_pct": 0,
   "max_risk_per_trade_pct": 0,
@@ -54,9 +52,9 @@ Ejemplo de estructura. Sustituir los IDs de ejemplo por los IDs comprobados y ap
 }
 ```
 
-Usar en `stop_file` la ruta absoluta del marcador operativo existente. La activación y los nuevos envíos se bloquean mientras exista. El módulo nunca quita el marcador. Los presupuestos limitan el nominal bruto acumulado más una reserva de costes. Los cierres y beneficios no reponen ese presupuesto. Los valores anteriores son ilustrativos.
+Usar en `stop_file` la ruta absoluta del marcador operativo existente. La activación y los nuevos envíos se bloquean mientras exista. El módulo nunca quita el marcador. `daily_budget_usd` y `total_budget_usd` son opcionales. Si se usan, limitan el nominal bruto acumulado más una reserva de costes y los cierres no reponen el presupuesto. Con ambos omitidos, el motor evalúa nuevas compras en cada ciclo sujeto al saldo, la señal, la reconciliación y los límites de riesgo. Los valores anteriores son ilustrativos.
 
-Completar `experimental_capital_usd` y los cuatro porcentajes con la política aprobada. Los porcentajes se expresan en puntos porcentuales mayores que cero. La suma del nominal de la orden y su reserva de costes debe caber en el límite por posición, el riesgo por operación y el margen restante de pérdida diaria y drawdown. El límite por posición usa el menor entre el capital aprobado y el patrimonio Demo comprobado. El riesgo por operación usa el capital aprobado.
+Completar `experimental_capital_usd` y los cuatro porcentajes con la política aprobada. Los porcentajes se expresan en puntos porcentuales mayores que cero. La suma del nominal de la orden y su reserva de costes debe caber en el límite por posición y el riesgo por operación. La pérdida máxima de las posiciones abiertas, con su reserva, y la de la nueva compra deben caber dentro del margen restante de pérdida diaria y drawdown. El límite por posición usa el menor entre el capital aprobado y el patrimonio Demo comprobado. El riesgo por operación usa el capital aprobado.
 
 La pérdida diaria suma las caídas observadas de patrimonio durante el día UTC, empezando en la última lectura válida anterior al cambio de día cuando existe. Las subidas no reponen ese margen. Para el drawdown, el diario suma la variación del patrimonio de la cuenta Demo al capital del proyecto. Se guarda el máximo observado del proyecto. Ambos límites bloquean nuevas compras y permiten los cierres de posiciones propias. El bloqueo diario dura hasta el siguiente día UTC. El bloqueo por drawdown queda persistido y requiere revisar el diario y la política. Reactivar el motor no borra el máximo ni el bloqueo. El diario queda asociado a la cuenta y al capital. [Cálculo de patrimonio eToro](https://api-portal.etoro.com/guides/calculate-equity)
 

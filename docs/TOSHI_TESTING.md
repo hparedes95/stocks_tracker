@@ -26,6 +26,14 @@ Las pruebas con carteras de ejemplo verifican que la pérdida diaria y el drawdo
 
 Las pruebas de admisión añaden el tope porcentual por posición y riesgo por operación, el margen de pérdida para una nueva compra y un saldo virtual muy superior al capital aprobado, para verificar la base de los límites.
 
+Las pruebas con presupuestos brutos omitidos verifican una compra después de más de cuatro admisiones previas, otra compra con una posición propia en el otro activo, y la prioridad de un cierre protector. Una señal cuyo impulso queda por debajo del diferencial registrado mantiene HOLD.
+
+## Comparación exploratoria con precios intradía
+
+Se evaluaron 8.466 velas de cinco minutos comunes a BTC y ETH de Yahoo Finance entre el 6 de noviembre y el 5 de diciembre de 2026. La señal usó velas cerradas y el envío hipotético se valoró con la apertura de la siguiente vela. Se compararon umbrales de impulso del 0,3 %, 0,5 % y 0,8 %, y costes hipotéticos de ida y vuelta de 20, 50 y 100 puntos básicos. El tramo final del 30 % terminó en pérdida para las nueve combinaciones. Con un impulso del 0,5 % y coste de 20 puntos básicos, el resultado fue −3,03 USD con 58 cierres simulados y nominal de 10 USD por compra. El estudio supuso costes fijos y ejecución según OHLC. Quedan por medir los diferenciales, comisiones y ejecuciones reales de Demo.
+
+Una segunda comparación sobre 16.531 velas comunes del 9 de octubre al 5 de diciembre de 2026 contrastó el impulso con un filtro de tendencia EMA y una ruptura de cuatro horas. Los tres criterios terminaron en pérdida con 20 y 50 puntos básicos de coste tanto en el periodo anterior al 6 de noviembre como en el periodo posterior. Con 20 puntos básicos, el filtro EMA redujo la pérdida frente al impulso en ambos tramos, de −2,69 a −1,95 USD y de −7,02 a −3,20 USD. Se mantuvo el umbral operativo existente.
+
 La prueba del panel activa la simulación desde Streamlit, ejecuta dos ciclos con velas sintéticas separadas por cinco minutos y comprueba el historial de decisiones en DuckDB. Después pulsa la parada de emergencia y verifica que la orden simulada pendiente pasa a cancelada y que los ciclos posteriores permanecen bloqueados.
 
 ## Validación manual en simulación

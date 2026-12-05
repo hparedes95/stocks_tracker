@@ -487,8 +487,9 @@ def test_demo_preflight_reports_safe_configuration_locations(tmp_path, monkeypat
 
     assert run_demo.main() == 1
     log = capsys.readouterr().err
-    expected = ("cost_reserve_usd", "daily_budget_usd", "total_budget_usd") if configured else variables
+    expected = ("cost_reserve_usd", "experimental_capital_usd", "max_daily_loss_pct") if configured else variables
     assert all(name in log for name in expected)
+    assert "daily_budget_usd" not in log and "total_budget_usd" not in log
     assert "private-fixture-value" not in log
     assert "private-unexpected-field" not in log
 
@@ -586,3 +587,91 @@ def test_demo_equity_uses_broker_investment_and_unrealized_pnl():
     assert portfolio.equity == 122
     portfolio.positions[0].unrealizedPnL = None
     assert portfolio.equity is None
+
+
+@pytest.mark.parametrize("case", ["no_position", "open_position", "protective_close"])
+def test_demo_chooses_the_strongest_after_spread_even_after_repeated_buys(
+    warehouse, tmp_path, case,
+):
+    existing_position = case != "no_position"
+    instruments = {BTC: 101, "ETH-USD": 202}
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments=instruments,
+        order_usd=10, cost_reserve_usd=1,
+        experimental_capital_usd=1000, max_position_pct=10, max_risk_per_trade_pct=5,
+        max_daily_loss_pct=3, max_drawdown_pct=10,
+        stop_file=tmp_path / "STOP",
+    )
+    demo_cycle.set_state("RUNNING", policy=policy)
+    rows = []
+    for i in range(5):
+        order_id, position_id = f"history-{i}", i + 30
+        evidence = json.dumps({
+            "order": {"instrument_id": 101, "usd": 10},
+            "verified_fill": {"position_id": position_id},
+            "cost_reserve_usd": 1,
+        })
+        rows.append((f"buy-{order_id}", demo_dispatch.MODE, BTC, "buy", NOW, evidence))
+        if i < 4 or not existing_position:
+            rows.append((f"close-{order_id}", demo_dispatch.MODE, BTC, "sell", NOW, evidence))
+    with db.connect() as conn:
+        conn.executemany("""
+            INSERT INTO orders (client_order_id, mode, ticker, side, submitted_at, raw, status,
+                                filled_qty, filled_avg_price)
+            VALUES (?, ?, ?, ?, ?, ?, 'filled', 0.1, 100)
+        """, rows)
+        conn.executemany("INSERT INTO toshi_demo_last_bar VALUES (?, ?, 100)", [
+            (ticker, NOW - timedelta(minutes=5)) for ticker in instruments
+        ])
+
+    portfolio = demo_market.Portfolio(
+        credit=990 if existing_position else 1000, orders=[], ordersForOpen=[], ordersForClose=[],
+        positions=[{"positionID": 34, "instrumentID": 101, "units": 0.1,
+                    "amount": 10, "unrealizedPnL": {"pnL": 0}}] if existing_position else [],
+    )
+    runner = demo_cycle.DemoCycle(policy, None, None, binding="fixture")
+    btc_price = 96 if case == "protective_close" else 101
+    bars = pd.DataFrame([
+        {"ticker": ticker, "source": "yfinance", "price": price, "bar_closed_at": NOW.replace(tzinfo=UTC)}
+        for ticker, price in ((BTC, btc_price), ("ETH-USD", 101.2))
+    ])
+    quotes = {
+        101: demo_market.Quote(instrumentId=101, quoteType="realtime", date=NOW,
+                               bid=btc_price - 0.9, ask=btc_price),
+        202: demo_market.Quote(instrumentId=202, quoteType="realtime", date=NOW, bid=101.2, ask=101.2),
+    }
+
+    result = runner._evaluate(bars, portfolio, quotes, NOW)
+    expected = [(BTC, "CLOSE"), ("ETH-USD", "HOLD")] if case == "protective_close" else [
+        (BTC, "HOLD"), ("ETH-USD", "BUY"),
+    ]
+    assert (result[0], result[2].action) == next(row for row in expected if row[1] != "HOLD")
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT ticker, decision FROM decision_log ORDER BY ticker").fetchall() == expected
+
+
+def test_demo_defers_a_buy_if_the_spread_consumes_the_observed_move(warehouse, tmp_path):
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202},
+        order_usd=10, cost_reserve_usd=1, experimental_capital_usd=1000,
+        max_position_pct=10, max_risk_per_trade_pct=5, max_daily_loss_pct=3, max_drawdown_pct=10,
+        stop_file=tmp_path / "STOP",
+    )
+    demo_cycle.set_state("RUNNING", policy=policy)
+    runner = demo_cycle.DemoCycle(policy, None, None, binding="fixture")
+    portfolio = demo_market.Portfolio(credit=1000, positions=[], orders=[], ordersForOpen=[], ordersForClose=[])
+    with db.connect() as conn:
+        conn.execute("INSERT INTO toshi_demo_last_bar VALUES (?, ?, 100)", [BTC, NOW - timedelta(minutes=5)])
+    bars = pd.DataFrame([{
+        "ticker": BTC, "source": "yfinance", "price": 100.6, "bar_closed_at": NOW.replace(tzinfo=UTC),
+    }])
+    quotes = {
+        instrument: demo_market.Quote(instrumentId=instrument, quoteType="realtime",
+                                      date=NOW, bid=100, ask=101)
+        for instrument in (101, 202)
+    }
+    assert runner._evaluate(bars, portfolio, quotes, NOW) == "hold"
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT reason_code FROM decision_log WHERE ticker = ?", [BTC]).fetchone() == (
+            "spread_exceeds_signal",
+        )
