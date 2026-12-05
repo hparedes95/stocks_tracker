@@ -268,11 +268,15 @@ def test_demo_reconciliation_persists_only_a_complete_fill_once(warehouse, monke
         assert conn.execute("SELECT qty, commission FROM fills").fetchall() == [(0.1, None)]
 
 
-@pytest.mark.parametrize("block", [None, "cash", "budget", "foreign", "stale", "stop", "daily_loss", "drawdown",
-    "position", "trade_risk", "daily_loss_headroom",
+@pytest.mark.parametrize("block", [None, "cash", "budget", "foreign", "portfolio", "stale", "stale_recovered",
+    "stop", "daily_loss", "drawdown", "position", "trade_risk", "daily_loss_headroom",
 ])
 def test_demo_automatic_cycle_with_reconciliation(warehouse, tmp_path, monkeypatch, block):
-    clock = SimpleNamespace(now=NOW, price=100, sent=[], present=False, confirm=False)
+    clock = SimpleNamespace(now=NOW, price=100, sent=[], present=False, confirm=False, quote_reads=0)
+    events = []
+    waits = []
+    monkeypatch.setattr(demo_cycle, "emit", lambda event, **data: events.append((event, data)))
+    monkeypatch.setattr(demo_cycle, "sleep", waits.append)
     for module in (demo_cycle, demo_dispatch, demo_lookup):
         monkeypatch.setattr(module, "utcnow", lambda: clock.now)
 
@@ -302,6 +306,8 @@ def test_demo_automatic_cycle_with_reconciliation(warehouse, tmp_path, monkeypat
             data = {"account": "demo", "binding": "fixture-pair", "max_usd": 10, "write_enabled": True,
                     "instruments": {"101": "real", "202": "real"}}
         elif url.endswith("/demo/pnl"):
+            if block == "portfolio":
+                return SimpleNamespace(status_code=503)
             positions = []
             if clock.present:
                 positions = [{"positionID": 10, "instrumentID": 101, "units": 0.1,
@@ -315,7 +321,9 @@ def test_demo_automatic_cycle_with_reconciliation(warehouse, tmp_path, monkeypat
                                         "orders": [], "ordersForOpen": [], "ordersForClose": []}}
         elif url.endswith("/market-data/rates"):
             assert params == {"instrumentIds": "101,202"}
-            stamp = clock.now - timedelta(seconds=61) if block == "stale" else clock.now
+            clock.quote_reads += 1
+            stale = block == "stale" or (block == "stale_recovered" and clock.quote_reads % 2 == 1)
+            stamp = clock.now - timedelta(seconds=74) if stale else clock.now
             data = {"results": [
                 {"instrumentId": index, "quoteType": "realtime", "date": stamp.replace(tzinfo=UTC).isoformat(),
                  "bid": clock.price, "ask": clock.price} for index in (101, 202)
@@ -367,15 +375,34 @@ def test_demo_automatic_cycle_with_reconciliation(warehouse, tmp_path, monkeypat
 
     monkeypatch.setattr(requests, "get", get)
     monkeypatch.setattr(requests, "post", send)
-    assert runner().run() == {"foreign": "position_mismatch", "stale": "broker_data_unavailable"}.get(block, "hold")
+    assert runner().run() == {
+        "foreign": "position_mismatch", "portfolio": "broker_data_unavailable", "stale": "broker_data_unavailable",
+    }.get(block, "hold")
+    if block in {"stale", "stale_recovered"}:
+        assert clock.quote_reads == 2
+        assert waits == [demo_cycle.QUOTE_RETRY_SECONDS]
+        event, data = events[-1]
+        assert "74.0 s" in data["initial_quotes"][BTC]
+        assert "74.0 s" in data["initial_quotes"]["ETH-USD"]
+        if block == "stale":
+            assert event == "toshi.demo_broker_data_unavailable"
+            assert data["reason"] == "quotes"
+            assert data["retry_quotes"] == data["initial_quotes"]
+            problem = runner().preflight_problem()
+            assert "BTC-USD" in problem and "ETH-USD" in problem and "74.0 s" in problem
+        else:
+            assert event == "toshi.demo_quotes_recovered"
+    elif block == "portfolio":
+        assert not waits and clock.quote_reads == 0
+        assert events == [("toshi.demo_broker_data_unavailable", {"level": "warning", "reason": "portfolio"})]
     clock.now += timedelta(minutes=5)
     clock.price = 101
     if block == "stop":
         policy.stop_file.touch()
-    if block is not None:
+    if block not in {None, "stale_recovered"}:
         assert runner().run() == {
             "cash": "hold", "budget": "hold", "foreign": "position_mismatch",
-            "stale": "broker_data_unavailable", "stop": "stopped",
+            "stale": "broker_data_unavailable", "portfolio": "broker_data_unavailable", "stop": "stopped",
             "daily_loss": "hold", "drawdown": "hold", "position": "hold", "trade_risk": "hold",
             "daily_loss_headroom": "hold",
         }[block]

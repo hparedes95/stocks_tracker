@@ -80,6 +80,8 @@ systemd-run --user --wait --collect --pipe \
 
 `--check` comprueba la ruta autenticada de OpenClaw, los límites del Gateway, los instrumentos y las lecturas eToro con cotizaciones recientes. Realiza únicamente solicitudes GET. La comprobación no acredita una ejecución de órdenes.
 
+Si un ciclo termina con `broker_data_unavailable`, el evento `toshi.demo_broker_data_unavailable` de `data/logs/` distingue la lectura de cartera de la lectura de cotizaciones y detalla el problema por activo. Si las cotizaciones no son utilizables, el ciclo espera cinco segundos y repite la consulta una vez. Solo evalúa señales con cotizaciones utilizables que tengan como máximo 60 segundos de antigüedad.
+
 Para comprobar solo la ruta del complemento antes de completar la política, usar `--check-gateway` en el mismo comando. Para esa prueba Stocks Tracker necesita el secreto dedicado del Gateway y su URL si difiere del valor local por defecto. El Gateway debe tener sus credenciales e instrumentos configurados. Con la escritura desactivada, el complemento admite la comprobación sin límite por orden configurado y rechaza los POST antes de contactar con eToro. La comprobación completa `--check` también verifica que los límites coincidan con la política. Ambas comprobaciones omiten los valores privados del diagnóstico y no abren DuckDB.
 
 Tras revisar la configuración y autorizar el envío Demo, establecer `TOSHI_DEMO_GATEWAY_WRITE_ENABLED=1` en el Gateway. Repetir el comando anterior con `--enable`, que comprueba también el permiso de envío. Copiar las unidades de `deploy/systemd/` a las unidades de usuario, recargar y habilitar el temporizador:

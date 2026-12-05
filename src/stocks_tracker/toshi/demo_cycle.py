@@ -6,9 +6,10 @@ import hashlib
 import hmac
 import json
 import os
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
+from time import sleep
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -24,6 +25,7 @@ from pydantic import (
 
 from ..core import db
 from ..core.ids import ulid
+from ..core.observability import emit
 from ..core.timeutils import utcnow
 from ..providers.base import ProviderError
 from ..providers.yfinance_provider import YFinanceProvider
@@ -37,13 +39,14 @@ from .demo_dispatch import (
     dispatch,
     enqueue,
 )
-from .demo_market import EtoroDemoMarket, Portfolio
+from .demo_market import EtoroDemoMarket, Portfolio, Quote
 from .engine import MAX_BAR_AGE, STOP_LOSS, TAKE_PROFIT, TICKERS, decide, fresh_bars
 from .storage import transaction
 
 MAX_SPREAD = 0.02
 MAX_PRICE_DIVERGENCE = 0.02
 ORDER_LIFETIME = timedelta(seconds=30)
+QUOTE_RETRY_SECONDS = 5
 STRATEGY = "toshi_demo_momentum_after_spread_v2"
 CENT = Decimal("0.01")
 
@@ -210,6 +213,17 @@ class DemoCycle:
             cost_reserve_pct=self.policy.cost_reserve_pct if account_mode else None,
         )
 
+    def _read_quotes(self) -> tuple[dict[int, Quote], datetime, dict[str, str]]:
+        market = self.broker.quotes(self.ids)
+        now = utcnow()
+        problems = {}
+        for ticker, instrument in self.policy.instruments.items():
+            quote = market.get(instrument)
+            problem = quote.problem(now) if quote is not None else "sin cotización verificable"
+            if problem is not None:
+                problems[ticker] = problem
+        return market, now, problems
+
     def preflight_problem(self, *, require_write: bool = False) -> str | None:
         """Comprueba conexiones Demo con consultas de lectura."""
         gateway_problem = self._gateway_problem(require_write=require_write)
@@ -225,10 +239,10 @@ class DemoCycle:
             return "la orden y su reserva superan el límite por posición"
         if self.policy.reserve > self.policy.trade_risk_cap(equity):
             return "la orden y su reserva superan el riesgo por operación"
-        quotes = self.broker.quotes(self.ids)
-        now = utcnow()
-        if set(quotes) != self.ids or not all(q.current(now) for q in quotes.values()):
-            return "eToro no devolvió cotizaciones recientes para todos los instrumentos"
+        _, _, problems = self._read_quotes()
+        if problems:
+            detail = ", ".join(f"{ticker} ({reason})" for ticker, reason in problems.items())
+            return f"eToro Demo no devolvió cotizaciones utilizables para {detail}"
         return None
 
     def run(self) -> str:
@@ -256,10 +270,19 @@ class DemoCycle:
         except ProviderError:
             return "signal_feed_unavailable"
         portfolio = self.broker.portfolio()
-        market = self.broker.quotes(self.ids)
-        now = utcnow()
-        if portfolio is None or set(market) != self.ids or not all(q.current(now) for q in market.values()):
+        if portfolio is None:
+            emit("toshi.demo_broker_data_unavailable", level="warning", reason="portfolio")
             return "broker_data_unavailable"
+
+        market, now, problems = self._read_quotes()
+        if problems:
+            sleep(QUOTE_RETRY_SECONDS)
+            market, now, retry_problems = self._read_quotes()
+            if retry_problems:
+                emit("toshi.demo_broker_data_unavailable", level="warning", reason="quotes",
+                     initial_quotes=problems, retry_quotes=retry_problems)
+                return "broker_data_unavailable"
+            emit("toshi.demo_quotes_recovered", initial_quotes=problems)
 
         candidate = self._evaluate(quotes, portfolio, market, now)
         if isinstance(candidate, str):
