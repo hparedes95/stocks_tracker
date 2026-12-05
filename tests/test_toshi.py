@@ -15,10 +15,12 @@ from streamlit.testing.v1 import AppTest
 
 from stocks_tracker.core import db
 from stocks_tracker.core.config import project_root
+from stocks_tracker.core.scoring import preset_hash
 from stocks_tracker.providers import yfinance_provider as yahoo
 from stocks_tracker.toshi import (
     demo_cycle,
     demo_dispatch,
+    demo_equities,
     demo_lookup,
     demo_market,
     engine,
@@ -486,6 +488,70 @@ def test_dashboard_halts_demo_and_retains_uncertain_dispatch(warehouse, tmp_path
         ]
 
 
+def test_demo_recovers_opening_by_order_id_and_external_close_once(warehouse, tmp_path, monkeypatch):
+    for module in (demo_cycle, demo_dispatch, demo_lookup):
+        monkeypatch.setattr(module, "utcnow", lambda: NOW + timedelta(hours=2))
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202}, order_usd=10,
+        cost_reserve_usd=1, experimental_capital_usd=1000, max_position_pct=10, max_risk_per_trade_pct=5,
+        max_daily_loss_pct=3, max_drawdown_pct=10, stop_file=tmp_path / "STOP",
+    )
+    demo_cycle.set_state("RUNNING", policy=policy)
+    order = demo_dispatch.Buy(instrument_id=101, usd=10, stop_loss=95, take_profit=105)
+    reference = demo_dispatch.enqueue("broker-stop-sample", order, ticker=BTC, expires_at=NOW + timedelta(hours=3))
+    with db.connect() as conn:
+        conn.execute("UPDATE orders SET status='acknowledged', broker_order_id='42', submitted_at=? "
+                     "WHERE client_order_id=?", [NOW, str(reference)])
+    portfolio = {"clientPortfolio": {"credit": 1005, "positions": [], "orders": [], "ordersForOpen": [],
+                                    "ordersForClose": []}}
+    reports = [{"positionId": 10, "instrumentId": 101, "orderId": 42, "isBuy": True, "units": 0.1,
+                "openRate": 100, "closeRate": 105, "closeTimestamp": "2026-12-04T13:00:00Z"}]
+    lookups = []
+
+    def get(url, *, params=None, **_):
+        if url.endswith("/orders:lookup"):
+            lookups.append(params)
+            if params == {"referenceId": str(reference)}:
+                return SimpleNamespace(status_code=404)
+            assert params == {"orderId": 42}
+            data = {"accountId": 1234, "orderId": 42, "status": {"id": 3}, "action": "open",
+                    "transaction": "buy", "requestedAmount": 10,
+                    "asset": {"instrumentId": 101, "leverage": 1, "side": "long"},
+                    "positionExecutions": [{"positionId": 10, "openingData": {
+                        "orderId": 42, "executionTime": "2026-12-04T12:01:00Z", "units": 0.1, "avgPrice": 100,
+                    }}]}
+        elif url.endswith("/trade/history"):
+            assert params == {"minDate": "2026-12-04T00:00:00Z", "page": 1, "pageSize": 100}
+            data = reports
+        elif url.endswith("/demo/pnl"):
+            data = portfolio
+        else:
+            assert url.endswith("/market-data/rates")
+            data = {"results": [{"instrumentId": instrument, "quoteType": "realtime",
+                                 "date": "2026-12-04T14:00:00Z", "bid": 105, "ask": 105}
+                                for instrument in (101, 202)]}
+        return SimpleNamespace(status_code=200, content=json.dumps(data).encode())
+
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(requests, "post", lambda *_a, **_kw: pytest.fail("No se debe reenviar ninguna orden"))
+    runner = demo_cycle.DemoCycle(policy, SimpleNamespace(readiness_problem=lambda *_a, **_kw: None),
+                                  demo_market.EtoroDemoMarket("app", "user", account_id=1234, customer_id=44),
+                                  binding="fixture", provider=SimpleNamespace(fetch_quotes=lambda *_a, **_kw: pd.DataFrame()))
+    assert runner.run() == "reconciled"
+    assert lookups == [{"referenceId": str(reference)}, {"orderId": 42}]
+    reports[0]["units"] = 0.05
+    assert runner.run() == "position_mismatch"
+    reports[0]["units"] = 0.1
+    assert runner.run() == "reconciled"
+    assert runner.run() == "hold"
+    with db.connect(read_only=True) as conn:
+        assert demo_cycle._owned(conn) == []
+        assert conn.execute("SELECT side, broker_order_id, price FROM fills ORDER BY filled_at").fetchall() == [
+            ("buy", "42", 100.0), ("sell", None, 105.0),
+        ]
+        assert conn.execute("SELECT DISTINCT status FROM orders").fetchall() == [("filled",)]
+
+
 def test_dashboard_shows_demo_decisions_and_distinguishes_confirmed_orders(warehouse):
     with db.connect() as conn:
         conn.executemany("""
@@ -856,6 +922,112 @@ def test_demo_selects_net_cost_leverage_and_reconciles_both_directions(warehouse
         assert conn.execute("SELECT side FROM fills ORDER BY filled_at").fetchall() == (
             [("sell",), ("buy",)] if short else [("buy",), ("sell",)]
         )
+
+
+def test_equity_eligibility_queries_demo_without_dispatch(monkeypatch):
+    def eligibility(url, *, json, **_):
+        assert url == "https://public-api.etoro.com/api/v2/trading/info/demo/eligibility"
+        assert json == {"symbols": ["ACME", "FUND"], "currency": "USD"}
+        base = {"allowOpenPosition": True, "allowClosePosition": True,
+                "allowedOrderQuantityType": "Both", "minPositionExposure": 10}
+        product = {"direction": "LONG", "settlementType": "REAL", "leverageValues": [1],
+                   "isPotential": False, "allowStopLossTakeProfit": True, "minPositionAmount": 10}
+        return SimpleNamespace(status_code=200, json=lambda: {
+            "currency": "USD", "eligibilities": [
+                dict(base, instrumentId=303, symbol="ACME", leverageConfigs=[product]),
+                dict(base, instrumentId=404, symbol="FUND",
+                     leverageConfigs=[dict(product, settlementType="CFD")]),
+            ],
+        })
+
+    monkeypatch.setattr(requests, "post", eligibility)
+    broker = demo_market.EtoroDemoMarket("app", "user", account_id=1234, customer_id=44)
+    result = broker.eligible_cash_instruments(["ACME", "FUND"])
+    assert set(result) == {"ACME"}
+    assert result["ACME"].instrument_id == 303
+
+
+def test_demo_quote_parser_keeps_valid_assets_when_other_quotes_are_invalid(monkeypatch):
+    def get(_url, **_):
+        quote = {"instrumentId": 101, "quoteType": "realtime", "date": "2026-12-04T12:00:00Z",
+                 "bid": 100, "ask": 101}
+        data = {"results": [quote, {"instrumentId": 202}, dict(quote, instrumentId=303),
+                            dict(quote, instrumentId=303), dict(quote, instrumentId=404)]}
+        return SimpleNamespace(status_code=200, content=json.dumps(data).encode())
+
+    monkeypatch.setattr(requests, "get", get)
+    broker = demo_market.EtoroDemoMarket("app", "user", account_id=1234, customer_id=44)
+    assert set(broker.quotes({101, 202, 303})) == {101}
+
+
+def test_ranked_equity_trades_during_regular_hours_even_when_eth_has_no_quote(warehouse, tmp_path, monkeypatch):
+    ticker = "ACME"
+    now = datetime(2026, 12, 7, 15, 0)
+    clock = SimpleNamespace(now=now)
+    for module in (demo_cycle, demo_dispatch):
+        monkeypatch.setattr(module, "utcnow", lambda: clock.now)
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202, ticker: 303},
+        trade_options={ticker: [{"action": "BUY", "settlement": "real", "leverage": 1,
+                                 "minimum_margin_usd": 10, "minimum_exposure_usd": 10,
+                                 "stop_loss_pct": 3, "take_profit_pct": 5,
+                                 "roundtrip_cost_pct": 0.1, "roundtrip_cost_usd": 0}]},
+        min_order_usd=10, cost_reserve_usd=1, capital_basis="demo_equity", max_position_pct=10,
+        max_risk_per_trade_pct=5, max_daily_loss_pct=10, max_drawdown_pct=10, stop_file=tmp_path / "STOP",
+    )
+    demo_cycle.set_state("RUNNING", policy=policy)
+    with db.connect() as conn:
+        inputs = [(ticker, "equity", "USD", 1.5), ("FUND", "etf", "USD", 2.0), ("FOREIGN", "equity", "EUR", 3.0)]
+        weights = preset_hash(str(demo_equities.get_settings().compute.get("weights_preset", "balanced")))
+        conn.execute("INSERT INTO scoring_runs (date, weights_hash) VALUES ('2026-12-04', ?)", [weights])
+        for symbol, asset_class, currency, score in inputs:
+            conn.execute("INSERT INTO instruments (ticker, asset_class, currency, exchange) VALUES (?, ?, ?, 'NYSE')",
+                         [symbol, asset_class, currency])
+            conn.execute("INSERT INTO prices_daily (ticker, date, volume) VALUES (?, '2026-12-04', 1000)", [symbol])
+            conn.execute("INSERT INTO indicators_daily (ticker, date, close, sma200) "
+                         "VALUES (?, '2026-12-04', 100, 90)", [symbol])
+            conn.execute("INSERT INTO factor_scores (ticker, date, weights_hash, composite) "
+                         "VALUES (?, '2026-12-04', ?, ?)", [symbol, weights, score])
+        assert list(demo_equities.ranked_equities(conn, now)) == ["FUND", ticker]
+
+    portfolio = demo_market.Portfolio(credit=1000, positions=[], orders=[], ordersForOpen=[], ordersForClose=[])
+    subscriptions = []
+
+    def rates(ids):
+        subscriptions.append(ids)
+        return {instrument: demo_market.Quote(instrumentId=instrument, quoteType="realtime", date=clock.now,
+                                              bid=101, ask=101) for instrument in ids if instrument != 202}
+
+    def candles(tickers, *, closed_only):
+        assert closed_only
+        return pd.DataFrame([{"ticker": symbol, "source": "yfinance",
+                              "price": 101 if clock.now == now and symbol == ticker else 100,
+                              "bar_closed_at": clock.now.replace(tzinfo=UTC)} for symbol in tickers])
+
+    sent = []
+
+    def submit(order, reference, *, expires_at):
+        sent.append(order)
+        return demo_dispatch.Acknowledgement(account="demo", reference_id=reference, broker_order_id=42)
+
+    runner = demo_cycle.DemoCycle(policy, SimpleNamespace(readiness_problem=lambda *_a, **_kw: None, submit=submit),
+                                  SimpleNamespace(portfolio=lambda: portfolio, quotes=rates), binding="fixture",
+                                  provider=SimpleNamespace(fetch_quotes=candles))
+    clock.now = now.replace(hour=13)
+    assert runner.run() == "hold"
+    assert subscriptions[-1] == {101, 202}
+    clock.now = now - timedelta(minutes=5)
+    assert runner.run() == "hold"
+    clock.now = now
+    assert runner.run() == "acknowledged"
+    opening, = sent
+    assert opening.instrument_id == 303 and opening.action == "BUY" and opening.leverage == 1
+    with db.connect(read_only=True) as conn:
+        rows = conn.execute("SELECT ticker, decision, reason_code FROM decision_log WHERE logged_at = ?", [now])
+        assert dict((symbol, (action, reason)) for symbol, action, reason in rows.fetchall()) == {
+            BTC: ("HOLD", "no_signal"), "ETH-USD": ("HOLD", "broker_data_unavailable"),
+            ticker: ("BUY", "positive_momentum"),
+        }
 
 
 @pytest.mark.parametrize(("cash", "daily_room", "drawdown_room", "budget", "expected"), [

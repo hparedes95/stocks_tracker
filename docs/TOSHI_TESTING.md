@@ -36,6 +36,8 @@ Las pruebas de base sobre saldo comparan dos patrimonios Demo y verifican el aju
 
 Las pruebas con respuestas simuladas abren y cierran posiciones largas y cortas con multiplicador x2. Verifican que el coste estimado influye en la elección entre x1 y x2, que el Gateway comprueba la exposición efectiva, que se abstiene ante productos incompatibles o costes superiores al límite, y que un cierre de corto se asienta como compra en el diario. La elegibilidad y los costes de cada combinación con la cuenta del VPS siguen pendientes de comprobar.
 
+Las pruebas del universo ampliado reutilizan un ranking temporal y comprueban el calendario de bolsa, la selección automática de una acción autorizada y el despacho simulado a x1 mientras falta una cotización de otro activo. Otra prueba reproduce una apertura que devuelve 404 por referencia, confirma por ID numérico y concilia desde el historial el cierre ejecutado por el bróker. Comprueba que sólo se asienta una apertura y un cierre y que el siguiente ciclo vuelve a evaluar el mercado.
+
 En Codex Cloud pasaron 86 pruebas de Toshi, paneles y secretos del repositorio, y las 8 pruebas del complemento. `--print-gateway-cap` se verificó con una política temporal de ejemplo que imprimió solo el porcentaje de riesgo y las reservas, sin consultar eToro.
 
 ## Comparación exploratoria con precios intradía

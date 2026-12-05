@@ -7,6 +7,7 @@ from contextlib import contextmanager
 
 from ..core import db
 from ..core.observability import emit
+from ..core.timeutils import utcnow
 from .demo_cycle import (
     ConfigurationError,
     configured_cycle,
@@ -15,6 +16,7 @@ from .demo_cycle import (
     set_state,
 )
 from .demo_dispatch import MODE
+from .demo_equities import ranked_equities
 
 
 class CycleBusy(RuntimeError):
@@ -52,6 +54,8 @@ def main() -> int:
     group.add_argument("--check-gateway", action="store_true", help="comprueba solo la ruta Demo de OpenClaw")
     group.add_argument("--list-equity-universe", action="store_true",
                        help="lista las acciones y ETF activos con precios para investigar")
+    group.add_argument("--check-ranked-equities", action="store_true",
+                       help="verifica elegibilidad Demo del ranking sin enviar órdenes")
     group.add_argument("--print-gateway-cap", action="store_true", help="muestra los límites del Gateway según la política")
     group.add_argument("--enable", action="store_true", help="habilita eToro Demo")
     group.add_argument("--halt", action="store_true", help="para el despacho y conserva la conciliación")
@@ -61,6 +65,20 @@ def main() -> int:
         set_state("HALTED" if args.halt else "DISABLED")
         return 0
     try:
+        if args.check_ranked_equities:
+            with db.connect(read_only=True) as conn:
+                ranking = ranked_equities(conn, utcnow())
+            symbols = list(ranking)[:100]
+            eligible = configured_cycle().broker.eligible_cash_instruments(symbols)
+            if eligible is None:
+                return _report_check("eToro no confirmó la elegibilidad de los productos", "")
+            print(json.dumps({
+                "checked": len(symbols), "ranked": len(ranking), "candidates": [
+                    {"ticker": ticker, "score": ranking[ticker][0], "ranking_date": ranking[ticker][1].isoformat(),
+                     **eligible[ticker].model_dump()} for ticker in symbols if ticker in eligible
+                ],
+            }, ensure_ascii=False))
+            return 0
         if args.list_equity_universe:
             with db.connect(read_only=True) as conn:
                 assets = conn.execute("""
@@ -109,12 +127,14 @@ def main() -> int:
     except CycleBusy:
         return db.EXIT_OCUPADO
     except ConfigurationError as exc:
-        if not (args.check or args.check_gateway or args.print_gateway_cap or args.list_equity_universe):
+        if not (args.check or args.check_gateway or args.print_gateway_cap
+                or args.list_equity_universe or args.check_ranked_equities):
             emit("toshi.demo_configuration_unavailable")
         print(f"Toshi Demo: {exc}.", file=sys.stderr)
         return 1
     except (KeyError, OSError, ValueError):
-        if not (args.check or args.check_gateway or args.print_gateway_cap or args.list_equity_universe):
+        if not (args.check or args.check_gateway or args.print_gateway_cap
+                or args.list_equity_universe or args.check_ranked_equities):
             emit("toshi.demo_configuration_unavailable")
         print("Toshi Demo: revisa la política y las variables Demo del servicio.", file=sys.stderr)
         return 1

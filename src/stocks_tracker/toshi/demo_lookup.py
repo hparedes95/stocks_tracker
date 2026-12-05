@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC
+from datetime import UTC, date
 from typing import Literal
 from uuid import UUID, uuid4
 
 import requests
-from pydantic import AwareDatetime, BaseModel, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, Field, StrictBool, TypeAdapter, ValidationError
 
 from ..core import db
 from ..core.timeutils import utcnow
@@ -73,6 +73,21 @@ class VerifiedFill(BaseModel):
     units: PositiveNumber
     price: PositiveNumber
     occurred: AwareDatetime
+
+
+class ClosedTrade(BaseModel):
+    positionId: PositiveID
+    instrumentId: PositiveID
+    orderId: PositiveID
+    isBuy: StrictBool
+    units: PositiveNumber
+    openRate: PositiveNumber
+    closeRate: PositiveNumber
+    closeTimestamp: AwareDatetime
+    netProfit: float | None = Field(default=None, allow_inf_nan=False)
+
+
+_trade_history = TypeAdapter(list[ClosedTrade])
 
 
 class EtoroDemoLookup:
@@ -155,6 +170,16 @@ class EtoroDemoLookup:
                                 units=closed.units, price=closed.rate, occurred=closed.occurred)
         except ValidationError:
             return None
+
+    def closed_trades(self, since: date) -> list[ClosedTrade]:
+        raw = self._get("/api/v1/trading/info/demo/trade/history",
+                        params={"minDate": since.isoformat() + "T00:00:00Z", "page": 1, "pageSize": 100})
+        if raw is not None:
+            try:
+                return _trade_history.validate_json(raw)
+            except ValidationError:
+                pass
+        return []
 
     def reconcile(self, reference: UUID) -> bool:
         """Asienta únicamente un fill completo confirmado por la consulta eToro."""

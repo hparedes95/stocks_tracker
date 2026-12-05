@@ -57,14 +57,14 @@ def cash_balance(db) -> float:
     return INITIAL_CASH + change
 
 
-def fresh_bars(quotes: pd.DataFrame, now: datetime) -> dict[str, tuple[datetime, float]]:
+def fresh_bars(quotes: pd.DataFrame, now: datetime, tickers=TICKERS) -> dict[str, tuple[datetime, float]]:
     required = {"ticker", "source", "price", "bar_closed_at"}
     if not required.issubset(quotes.columns):
         return {}
     bars = {}
     unique = quotes.drop_duplicates(subset="ticker", keep=False)
     for row in unique.itertuples(index=False):
-        if str(row.ticker) not in TICKERS or str(row.source) != "yfinance":
+        if str(row.ticker) not in tickers or str(row.source) != "yfinance":
             continue
         if not isinstance(row.bar_closed_at, datetime) or pd.isna(row.bar_closed_at):
             continue

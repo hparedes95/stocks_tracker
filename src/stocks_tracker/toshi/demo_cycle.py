@@ -6,12 +6,12 @@ import hashlib
 import hmac
 import json
 import os
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Annotated, Literal, NamedTuple
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from pydantic import (
     BaseModel,
@@ -27,6 +27,7 @@ from ..core import db
 from ..core.ids import ulid
 from ..core.observability import emit
 from ..core.timeutils import utcnow
+from ..core.trading_calendar import session_status
 from ..providers.base import ProviderError
 from ..providers.yfinance_provider import YFinanceProvider
 from .demo_dispatch import (
@@ -42,6 +43,7 @@ from .demo_dispatch import (
     dispatch,
     enqueue,
 )
+from .demo_equities import MARKET, WATCH_COUNT, ranked_equities
 from .demo_market import EtoroDemoMarket, Portfolio, Quote
 from .engine import MAX_BAR_AGE, STOP_LOSS, TAKE_PROFIT, TICKERS, decide, fresh_bars
 from .storage import transaction
@@ -111,14 +113,17 @@ class Policy(BaseModel):
 
     @model_validator(mode="after")
     def check_limits(self) -> Policy:
-        if (set(self.instruments) != set(TICKERS)
-                or len(set(self.instruments.values())) != len(TICKERS)):
-            raise ValueError("Se requiere un instrumento Demo distinto para BTC y ETH")
+        if not set(TICKERS) <= self.instruments.keys() or len(set(self.instruments.values())) != len(self.instruments):
+            raise ValueError("Se requiere un ID Demo único por activo, con BTC y ETH")
         if self.trade_options and (self.order_usd is not None or not self.trade_options.keys() <= self.instruments.keys()):
             raise ValueError("Las opciones Demo requieren activos configurados y nominal dinámico")
         for options in self.trade_options.values():
             if not options or len({(o.action, o.settlement, o.leverage) for o in options}) != len(options):
                 raise ValueError("Cada opción Demo debe ser única por sentido, liquidación y multiplicador")
+        for ticker in self.instruments.keys() - set(TICKERS):
+            options = self.trade_options.get(ticker, ())
+            if len(options) != 1 or (options[0].action, options[0].settlement, options[0].leverage) != ("BUY", "real", 1):
+                raise ValueError("Acciones y ETF requieren un producto verificado al contado a x1")
         if self.order_usd is None and self.min_order_usd is None:
             raise ValueError("El nominal dinámico requiere el mínimo verificado del bróker")
         if self.order_usd is not None and self.min_order_usd is not None and self.order_usd < self.min_order_usd:
@@ -232,6 +237,8 @@ class OwnedPosition(NamedTuple):
     leverage: int | None
     stop_loss: float | None
     take_profit: float | None
+    broker_order_id: str | None
+    filled_at: datetime | None
 
 
 def _owned(conn) -> list[OwnedPosition]:
@@ -239,7 +246,8 @@ def _owned(conn) -> list[OwnedPosition]:
         SELECT ticker, (raw::JSON->'order'->>'instrument_id')::BIGINT,
                (raw::JSON->'verified_fill'->>'position_id')::BIGINT, filled_qty, filled_avg_price,
                coalesce(raw::JSON->'order'->>'action', 'BUY') = 'SELL', (raw::JSON->'order'->>'leverage')::INTEGER,
-               (raw::JSON->'order'->>'stop_loss')::DOUBLE, (raw::JSON->'order'->>'take_profit')::DOUBLE
+               (raw::JSON->'order'->>'stop_loss')::DOUBLE, (raw::JSON->'order'->>'take_profit')::DOUBLE,
+               broker_order_id, filled_at
         FROM orders b WHERE b.mode = ? AND b.status = 'filled'
           AND coalesce(b.raw::JSON->'order'->>'action', CASE WHEN b.side = 'buy' THEN 'BUY' END) IN ('BUY', 'SELL')
           AND NOT EXISTS (
@@ -273,9 +281,10 @@ class DemoCycle:
             products=self.policy.gateway_products,
         )
 
-    def _quote_problems(self, market: dict[int, Quote], now: datetime) -> dict[str, str]:
+    def _quote_problems(self, market: dict[int, Quote], now: datetime, tickers=TICKERS) -> dict[str, str]:
         problems = {}
-        for ticker, instrument in self.policy.instruments.items():
+        for ticker in tickers:
+            instrument = self.policy.instruments[ticker]
             quote = market.get(instrument)
             problem = quote.problem(now) if quote is not None else "sin cotización verificable"
             if problem is not None:
@@ -297,7 +306,7 @@ class DemoCycle:
             return "la orden y su reserva superan el límite por posición"
         if self.policy.reserve > self.policy.trade_risk_cap(equity):
             return "la orden y su reserva superan el riesgo por operación"
-        market = self.broker.quotes(self.ids)
+        market = self.broker.quotes({self.policy.instruments[ticker] for ticker in TICKERS})
         problems = self._quote_problems(market, utcnow())
         if problems:
             detail = ", ".join(f"{ticker} ({reason})" for ticker, reason in problems.items())
@@ -312,6 +321,7 @@ class DemoCycle:
                 SELECT client_order_id FROM orders WHERE mode = ?
                   AND status IN ('claimed', 'acknowledged')
             """, [MODE]).fetchall()
+            owned = _owned(conn) if state and state[1] and not outstanding else []
 
         if state is None or state[1] is None:
             return "disabled"
@@ -325,14 +335,27 @@ class DemoCycle:
         if self._gateway_problem(require_write=True) is not None:
             return "gateway_unavailable"
 
-        try:
-            quotes = self.provider.fetch_quotes(list(TICKERS), closed_only=True)
-        except ProviderError:
-            return "signal_feed_unavailable"
         portfolio = self.broker.portfolio()
         if portfolio is None:
             emit("toshi.demo_broker_data_unavailable", level="warning", reason="portfolio")
             return "broker_data_unavailable"
+        if not portfolio.busy and self._reconcile_broker_closes(owned, portfolio, utcnow()):
+            return "reconciled"
+
+        ranks = {}
+        watched = list(TICKERS)
+        equities = self.policy.instruments.keys() - set(TICKERS)
+        if equities and session_status(MARKET, utcnow())[0]:
+            with db.connect(read_only=True) as conn:
+                ranking = ranked_equities(conn, utcnow())
+            held = {position.ticker for position in owned} & equities
+            ranks = {ticker: score for ticker, score in ranking.items() if ticker in equities}
+            watched.extend(dict.fromkeys([*sorted(held), *list(ranks)[:WATCH_COUNT]]))
+        ids = {self.policy.instruments[ticker] for ticker in watched}
+        try:
+            quotes = self.provider.fetch_quotes(watched, closed_only=True)
+        except ProviderError:
+            return "signal_feed_unavailable"
 
         attempts = []
         for attempt in range(MAX_QUOTE_ATTEMPTS):
@@ -342,27 +365,31 @@ class DemoCycle:
                 sleep(QUOTE_RETRY_SECONDS)
                 if self.policy.stopped:
                     return "stopped"
-            market = self.broker.quotes(self.ids)
+            market = self.broker.quotes(ids)
             now = utcnow()
-            problems = self._quote_problems(market, now)
-            if attempt and not problems:
+            problems = self._quote_problems(market, now, watched)
+            usable = len(problems) < len(watched)
+            if attempt and usable:
                 portfolio = self.broker.portfolio()
                 if portfolio is None:
                     emit("toshi.demo_broker_data_unavailable", level="warning", reason="portfolio")
                     return "broker_data_unavailable"
                 now = utcnow()
-                problems = self._quote_problems(market, now)
+                problems = self._quote_problems(market, now, watched)
+                usable = len(problems) < len(watched)
             attempts.append({"checked_at": now, "problems": problems})
-            if not problems:
+            if usable:
                 break
-        if problems:
+        if not usable:
             emit("toshi.demo_broker_data_unavailable", level="warning", reason="quotes",
                  initial_quotes=attempts[0]["problems"], retry_quotes=problems, quote_attempts=attempts)
             return "broker_data_unavailable"
         if len(attempts) > 1:
             emit("toshi.demo_quotes_recovered", initial_quotes=attempts[0]["problems"], quote_attempts=attempts)
 
-        candidate = self._evaluate(quotes, portfolio, market, now)
+        for ticker in problems:
+            market.pop(self.policy.instruments[ticker], None)
+        candidate = self._evaluate(quotes, portfolio, market, now, watched=watched, ranks=ranks)
         if isinstance(candidate, str):
             return candidate
         ticker, stamp, order = candidate
@@ -371,6 +398,56 @@ class DemoCycle:
                             cost_reserve_usd=self.policy.order_cost_reserve(order.usd * (order.leverage or 1))
                             if isinstance(order, OpenOrder) else None)
         return dispatch(reference, self.gateway, stop_file=self.policy.stop_file)
+
+    def _reconcile_broker_closes(self, owned, portfolio, now):
+        observed = {position.positionID for position in portfolio.positions}
+        missing = [position for position in owned if position.position_id not in observed
+                   and position.filled_at is not None and position.broker_order_id is not None]
+        if not missing:
+            return False
+        oldest = min(position.filled_at.date() for position in missing)
+        history = self.broker.closed_trades(max(oldest, now.date() - timedelta(days=364)))
+        matched = []
+        for position in missing:
+            rows = [trade for trade in history if trade.positionId == position.position_id]
+            if len(rows) != 1:
+                continue
+            trade, = rows
+            closed = trade.closeTimestamp.astimezone(UTC).replace(tzinfo=None)
+            if (str(trade.orderId) == position.broker_order_id and trade.instrumentId == position.instrument
+                    and trade.isBuy != position.short and trade.units == position.units
+                    and trade.openRate == position.entry and position.filled_at <= closed <= now):
+                matched.append((position, trade, closed))
+        if not matched:
+            return False
+        saved = False
+        with transaction() as conn:
+            remaining = set(_owned(conn))
+            for position, trade, closed in matched:
+                if position not in remaining:
+                    continue
+                intent = f"broker_history_close:{position.position_id}"
+                reference = str(uuid5(NAMESPACE_URL, f"{MODE}:{intent}"))
+                side = "buy" if position.short else "sell"
+                close_order = Close(instrument_id=position.instrument, position_id=position.position_id,
+                                    units=position.units, position_side="short" if position.short else None)
+                record = json.dumps({"order": close_order.model_dump(exclude_none=True),
+                                     "verified_fill": {"position_id": position.position_id},
+                                     "broker_trade_history": trade.model_dump(mode="json")})
+                order = conn.execute("""
+                    INSERT INTO orders (client_order_id, intent_id, mode, broker, ticker, side, order_type,
+                                       status, filled_qty, filled_avg_price, filled_at, updated_at, raw)
+                    VALUES (?, ?, ?, 'etoro', ?, ?, 'broker_history', 'filled', ?, ?, ?, ?, ?)
+                    ON CONFLICT DO NOTHING RETURNING client_order_id
+                """, [reference, intent, MODE, position.ticker, side, trade.units, trade.closeRate,
+                      closed, now, record]).fetchone()
+                if order:
+                    conn.execute("""
+                        INSERT INTO fills (fill_id, client_order_id, ticker, side, qty, price, filled_at, commission, mode)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                    """, [reference, reference, position.ticker, side, trade.units, trade.closeRate, closed, MODE])
+                    saved = True
+        return saved
 
     def _entry_order(self, ticker, action, exposure, signal, strength, entry_price):
         instrument = self.policy.instruments[ticker]
@@ -407,8 +484,11 @@ class DemoCycle:
             candidates.append((order, net))
         return max(candidates, key=lambda candidate: (candidate[1], -candidate[0].leverage), default=None)
 
-    def _evaluate(self, quotes, portfolio: Portfolio, market, now):
-        bars = fresh_bars(quotes, now)
+    def _evaluate(self, quotes, portfolio: Portfolio, market, now, *, watched=TICKERS, ranks=None):
+        bars = fresh_bars(quotes, now, watched)
+        ranks = ranks or {}
+        has_equities = any(ticker not in TICKERS for ticker in watched)
+        equities_open = has_equities and session_status(MARKET, now)[0]
         with transaction() as conn:
             # Una orden en cola que no llegó a reclamarse se vuelve a evaluar
             # desde otra vela. Los envíos reclamados se concilian en run().
@@ -444,13 +524,19 @@ class DemoCycle:
             candidates = {}
             decisions = {}
             run_id = ulid()
-            for ticker in TICKERS:
+            for ticker in watched:
                 bar = bars.get(ticker)
+                instrument = self.policy.instruments[ticker]
+                rate = market.get(instrument)
+                if ticker not in TICKERS and not equities_open:
+                    decisions[ticker] = ("HOLD", "market_closed", bar, None)
+                    continue
+                if rate is None:
+                    decisions[ticker] = ("HOLD", "broker_data_unavailable", bar, None)
+                    continue
                 prior = conn.execute(
                     "SELECT closed_at, price FROM toshi_demo_last_bar WHERE ticker = ?", [ticker],
                 ).fetchone()
-                instrument = self.policy.instruments[ticker]
-                rate = market[instrument]
                 position = owned_by_ticker.get(ticker)
                 short = position.short if position else False
                 allow_short = any(option.action == "SELL" for option in self.policy.trade_options.get(ticker, ()))
@@ -469,7 +555,9 @@ class DemoCycle:
 
                 if action in ("BUY", "SELL"):
                     entry_price = rate.ask if action == "BUY" else rate.bid
-                    if buy_problem is not None:
+                    if ticker not in TICKERS and ticker not in ranks:
+                        action, reason = "HOLD", "rank_unavailable"
+                    elif buy_problem is not None:
                         action, reason = "HOLD", buy_problem
                     elif ((rate.ask - rate.bid) / rate.bid > MAX_SPREAD
                             or abs(entry_price / bar[1] - 1) > MAX_PRICE_DIVERGENCE
@@ -511,7 +599,10 @@ class DemoCycle:
             for ticker, (action, reason, bar, rate) in decisions.items():
                 if ticker in candidates and ticker != selected:
                     action, reason = "HOLD", "other_signal_prioritized"
-                evidence = {"bid": rate.bid, "ask": rate.ask}
+                evidence = {"bid": rate.bid, "ask": rate.ask} if rate else {}
+                if ticker in ranks:
+                    score, ranked_on = ranks[ticker]
+                    evidence.update(ranking_score=score, ranking_date=ranked_on.isoformat())
                 if ticker == selected and isinstance(candidates[ticker][1], OpenOrder):
                     order = candidates[ticker][1]
                     evidence.update(leverage=order.leverage or 1, margin_usd=order.usd,
