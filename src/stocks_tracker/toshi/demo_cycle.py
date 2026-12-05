@@ -51,6 +51,8 @@ class Policy(BaseModel):
     cost_reserve_usd: PositiveNumber
     daily_budget_usd: PositiveNumber
     total_budget_usd: PositiveNumber
+    max_daily_loss_pct: Annotated[float, Field(gt=0, lt=100, strict=True, allow_inf_nan=False)]
+    max_drawdown_pct: Annotated[float, Field(gt=0, lt=100, strict=True, allow_inf_nan=False)]
     stop_file: Path
 
     @model_validator(mode="after")
@@ -135,8 +137,12 @@ class DemoCycle:
         )
         if gateway_problem is not None:
             return gateway_problem
-        if self.broker.portfolio() is None:
+        portfolio = self.broker.portfolio()
+        if portfolio is None:
             return "eToro Demo no devolvió una cartera verificable"
+        equity = portfolio.equity
+        if equity is None or equity <= 0:
+            return "eToro Demo no devolvió un patrimonio utilizable para los límites de pérdida"
         quotes = self.broker.quotes(self.ids)
         now = utcnow()
         if set(quotes) != self.ids or not all(q.current(now) for q in quotes.values()):
@@ -203,6 +209,7 @@ class DemoCycle:
             if own and self.policy.instruments.get(own[0]) != own[1]:
                 return "instrument_changed"
 
+            loss_limit = self._loss_limit(conn, portfolio, now)
             budget = self._budget_allows(conn, now)
             candidate = None
             run_id = ulid()
@@ -221,7 +228,9 @@ class DemoCycle:
                     action, reason = "CLOSE", "broker_take_profit"
 
                 if action == "BUY":
-                    if (own or candidate or not budget or portfolio.credit < self.policy.reserve
+                    if loss_limit is not None:
+                        action, reason = "HOLD", loss_limit
+                    elif (own or candidate or not budget or portfolio.credit < self.policy.reserve
                             or (rate.ask - rate.bid) / rate.bid > MAX_SPREAD
                             or abs(rate.ask / bar[1] - 1) > MAX_PRICE_DIVERGENCE
                             or bar[0] + MAX_BAR_AGE <= now):
@@ -256,6 +265,48 @@ class DemoCycle:
                 """, [f"{run_id}:{ticker}", run_id, now, MODE, STRATEGY, ticker, action, reason,
                       json.dumps({"bar_closed_at": bar[0].isoformat(), "price": bar[1]} if bar else {})])
         return candidate if candidate is not None else "hold"
+
+    def _loss_limit(self, conn, portfolio: Portfolio, now) -> str | None:
+        equity = portfolio.equity
+        if equity is None:
+            return "equity_unavailable"
+        peak, baseline, previous_day, previous_rule = conn.execute("""
+            SELECT peak_equity, day_start_equity, day_start_date, halt_rule
+            FROM bot_state WHERE mode = ?
+        """, [MODE]).fetchone()
+        today = now.date()
+        if previous_day is not None and today < previous_day:
+            return "risk_clock_reversed"
+        if previous_day != today or baseline is None:
+            latest = conn.execute("""
+                SELECT equity FROM portfolio_snapshots WHERE mode = ? AND snapshot_at < ?
+                ORDER BY snapshot_at DESC LIMIT 1
+            """, [MODE, now]).fetchone()
+            baseline = latest[0] if latest else equity
+            if previous_rule == "daily_loss_limit":
+                previous_rule = None
+        peak = max(peak if peak is not None else equity, equity)
+        if peak <= 0 or baseline <= 0:
+            return "equity_unavailable"
+        drawdown = (peak - equity) / peak * 100
+        day_loss = (baseline - equity) / baseline * 100
+        rule = None
+        if previous_rule == "drawdown_limit" or drawdown >= self.policy.max_drawdown_pct:
+            rule = "drawdown_limit"
+        elif previous_rule == "daily_loss_limit" or day_loss >= self.policy.max_daily_loss_pct:
+            rule = "daily_loss_limit"
+
+        conn.execute("""
+            UPDATE bot_state SET peak_equity = ?, day_start_equity = ?, day_start_date = ?,
+                halt_rule = ? WHERE mode = ?
+        """, [peak, baseline, today, rule, MODE])
+        conn.execute("""
+            INSERT INTO portfolio_snapshots (snapshot_at, mode, strategy_id, cash, equity,
+                n_positions, peak_equity, drawdown_pct, pnl_day)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+        """, [now, MODE, STRATEGY, portfolio.credit, equity, len(portfolio.positions),
+              peak, drawdown, equity - baseline])
+        return rule
 
     def _budget_allows(self, conn, now) -> bool:
         # Presupuesto bruto acumulado. Las ventas, los beneficios y los

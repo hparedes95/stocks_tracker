@@ -1,5 +1,6 @@
 """Lecturas de cartera y cotizaciones para admisión de órdenes Demo."""
 
+import math
 from datetime import UTC, datetime, timedelta
 
 from pydantic import BaseModel, Field, ValidationError
@@ -8,10 +9,16 @@ from .demo_dispatch import PositiveID, PositiveNumber
 from .demo_lookup import EtoroDemoLookup
 
 
+class _UnrealizedPnL(BaseModel):
+    pnL: float = Field(allow_inf_nan=False, strict=True)
+
+
 class Position(BaseModel):
     positionID: PositiveID
     instrumentID: PositiveID
     units: PositiveNumber
+    amount: float | None = Field(default=None, ge=0, allow_inf_nan=False, strict=True)
+    unrealizedPnL: _UnrealizedPnL | None = None
 
 
 class Portfolio(BaseModel):
@@ -25,6 +32,18 @@ class Portfolio(BaseModel):
     @property
     def busy(self) -> bool:
         return bool(self.orders or self.ordersForOpen or self.ordersForClose or self.mirrors)
+
+    @property
+    def equity(self) -> float | None:
+        # Para una cuenta dedicada sin órdenes pendientes ni copia social.
+        if self.busy:
+            return None
+        equity = self.credit
+        for position in self.positions:
+            if position.amount is None or position.unrealizedPnL is None:
+                return None
+            equity += position.amount + position.unrealizedPnL.pnL
+        return equity if math.isfinite(equity) else None
 
 
 class _PortfolioResponse(BaseModel):

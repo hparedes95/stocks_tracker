@@ -46,7 +46,9 @@ try:
             SELECT count(DISTINCT run_id), max(logged_at)
             FROM decision_log WHERE mode = ?
         """, [MODE]).fetchone()
-        demo_state = db.execute("SELECT state FROM bot_state WHERE mode = ?", [demo_dispatch.MODE]).fetchone()
+        demo_state = db.execute(
+            "SELECT state, halt_rule FROM bot_state WHERE mode = ?", [demo_dispatch.MODE],
+        ).fetchone()
         demo_pending, demo_fills = db.execute("""
             SELECT COUNT(*) FILTER (WHERE status IN ('queued', 'claimed', 'acknowledged')),
                    COUNT(*) FILTER (WHERE status = 'filled')
@@ -102,6 +104,9 @@ with decisions_tab:
 with st.expander("eToro Demo"):
     demo_label = labels[demo_state[0]] if demo_state else "Desactivado"
     st.caption(f"Estado {demo_label} · Órdenes pendientes {demo_pending} · Ejecuciones confirmadas {demo_fills}")
+    risk_labels = {"daily_loss_limit": "límite de pérdida diaria", "drawdown_limit": "límite de drawdown"}
+    if demo_state and demo_state[1] in risk_labels:
+        st.warning(f"Compras bloqueadas por {risk_labels[demo_state[1]]}.")
     if st.button("Parada de emergencia Demo", disabled=demo_state is None or demo_state[0] == "HALTED"):
         try:
             demo_cycle.set_state("HALTED")
