@@ -29,12 +29,13 @@ from .demo_dispatch import (
     enqueue,
 )
 from .demo_market import EtoroDemoMarket, Portfolio
-from .engine import MAX_BAR_AGE, STOP_LOSS, STRATEGY, TAKE_PROFIT, TICKERS, decide, fresh_bars
+from .engine import MAX_BAR_AGE, STOP_LOSS, TAKE_PROFIT, TICKERS, decide, fresh_bars
 from .storage import transaction
 
 MAX_SPREAD = 0.02
 MAX_PRICE_DIVERGENCE = 0.02
 ORDER_LIFETIME = timedelta(seconds=30)
+STRATEGY = "toshi_demo_momentum_after_spread_v2"
 
 
 class ConfigurationError(ValueError):
@@ -49,8 +50,8 @@ class Policy(BaseModel):
     instruments: dict[str, Annotated[int, Field(gt=0, le=2**31 - 1, strict=True)]]
     order_usd: PositiveNumber
     cost_reserve_usd: PositiveNumber
-    daily_budget_usd: PositiveNumber
-    total_budget_usd: PositiveNumber
+    daily_budget_usd: PositiveNumber | None = None
+    total_budget_usd: PositiveNumber | None = None
     experimental_capital_usd: PositiveNumber
     max_position_pct: Annotated[float, Field(gt=0, le=100, strict=True, allow_inf_nan=False)]
     max_risk_per_trade_pct: Annotated[float, Field(gt=0, le=100, strict=True, allow_inf_nan=False)]
@@ -63,8 +64,11 @@ class Policy(BaseModel):
         if (set(self.instruments) != set(TICKERS)
                 or len(set(self.instruments.values())) != len(TICKERS)):
             raise ValueError("Se requiere un instrumento Demo distinto para BTC y ETH")
-        if not self.order_usd + self.cost_reserve_usd <= self.daily_budget_usd <= self.total_budget_usd:
+        budgets = [amount for amount in (self.daily_budget_usd, self.total_budget_usd) if amount is not None]
+        if any(self.reserve > amount for amount in budgets):
             raise ValueError("El nominal y la reserva deben caber dentro de los presupuestos")
+        if len(budgets) == 2 and budgets[0] > budgets[1]:
+            raise ValueError("El presupuesto bruto diario no puede superar al total")
         if not self.stop_file.is_absolute() or not self.stop_file.parent.is_dir():
             raise ValueError("STOP debe apuntar a un directorio existente del operador")
         return self
@@ -219,16 +223,18 @@ class DemoCycle:
                 return "broker_pending_orders"
             expected = {(row[2], row[1], row[3]) for row in positions}
             observed = {(pos.positionID, pos.instrumentID, pos.units) for pos in portfolio.positions}
-            if len(positions) > 1 or len(portfolio.positions) != len(positions) or observed != expected:
+            owned_by_ticker = {row[0]: row for row in positions}
+            if (len(owned_by_ticker) != len(positions)
+                    or len(portfolio.positions) != len(positions) or observed != expected):
                 return "position_mismatch"
-            own = positions[0] if positions else None
-            if own and self.policy.instruments.get(own[0]) != own[1]:
+            if any(self.policy.instruments.get(ticker) != row[1] for ticker, row in owned_by_ticker.items()):
                 return "instrument_changed"
 
             loss_limit = self._loss_limit(conn, portfolio, now)
             broker_equity = portfolio.equity
             budget = self._budget_allows(conn, now)
-            candidate = None
+            candidates = {}
+            decisions = {}
             run_id = ulid()
             for ticker in TICKERS:
                 bar = bars.get(ticker)
@@ -237,7 +243,7 @@ class DemoCycle:
                 ).fetchone()
                 instrument = self.policy.instruments[ticker]
                 rate = market[instrument]
-                position = own if own and own[0] == ticker else None
+                position = owned_by_ticker.get(ticker)
                 action, reason = decide(bar, prior, position[4] if position else None, check_protection=False)
                 if position and rate.bid <= position[4] * (1 - STOP_LOSS):
                     action, reason = "CLOSE", "broker_stop_loss"
@@ -251,17 +257,21 @@ class DemoCycle:
                         action, reason = "HOLD", "position_limit"
                     elif not self.policy.trade_risk_allows:
                         action, reason = "HOLD", "trade_risk_limit"
-                    elif (own or candidate or not budget or portfolio.credit < self.policy.reserve
+                    elif (not budget or portfolio.credit < self.policy.reserve
                             or (rate.ask - rate.bid) / rate.bid > MAX_SPREAD
                             or abs(rate.ask / bar[1] - 1) > MAX_PRICE_DIVERGENCE
                             or bar[0] + MAX_BAR_AGE <= now):
                         action, reason = "HOLD", "admission_limit"
                     else:
-                        candidate = (ticker, bar[0], Buy(
-                            instrument_id=instrument, usd=self.policy.order_usd,
-                            stop_loss=rate.ask * (1 - STOP_LOSS),
-                            take_profit=rate.ask * (1 + TAKE_PROFIT),
-                        ))
+                        strength = bar[1] / prior[1] - 1 - (rate.ask - rate.bid) / rate.ask
+                        if strength <= 0:
+                            action, reason = "HOLD", "spread_exceeds_signal"
+                        else:
+                            candidates[ticker] = (bar[0], Buy(
+                                instrument_id=instrument, usd=self.policy.order_usd,
+                                stop_loss=rate.ask * (1 - STOP_LOSS),
+                                take_profit=rate.ask * (1 + TAKE_PROFIT),
+                            ), (False, strength))
                 elif action == "CLOSE":
                     # Para proteger una posición, el precio reciente de eToro
                     # puede justificar un cierre incluso con Yahoo atrasado.
@@ -269,23 +279,36 @@ class DemoCycle:
                     if stamp + MAX_BAR_AGE <= now:
                         action, reason = "HOLD", "stale_close_signal"
                     else:
-                        candidate = (ticker, stamp, Close(
+                        urgency = {"broker_stop_loss": 3, "broker_take_profit": 2}.get(reason, 1)
+                        candidates[ticker] = (stamp, Close(
                             instrument_id=instrument, position_id=position[2], units=position[3],
-                        ))
+                        ), (True, urgency))
 
                 if bar and (prior is None or bar[0] > prior[0]):
                     conn.execute("""
                         INSERT INTO toshi_demo_last_bar VALUES (?, ?, ?) ON CONFLICT (ticker)
                         DO UPDATE SET closed_at = excluded.closed_at, price = excluded.price
                     """, [ticker, *bar])
+                decisions[ticker] = (action, reason, bar, rate)
+
+            selected = max(candidates, key=lambda ticker: candidates[ticker][2], default=None)
+            for ticker, (action, reason, bar, rate) in decisions.items():
+                if ticker in candidates and ticker != selected:
+                    action, reason = "HOLD", "other_signal_prioritized"
+                evidence = {"bid": rate.bid, "ask": rate.ask}
+                if bar:
+                    evidence.update(bar_closed_at=bar[0].isoformat(), price=bar[1])
                 conn.execute("""
                     INSERT INTO decision_log
                         (decision_id, run_id, logged_at, mode, strategy_id, ticker, decision,
                          reason_code, context)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, [f"{run_id}:{ticker}", run_id, now, MODE, STRATEGY, ticker, action, reason,
-                      json.dumps({"bar_closed_at": bar[0].isoformat(), "price": bar[1]} if bar else {})])
-        return candidate if candidate is not None else "hold"
+                      json.dumps(evidence)])
+        if selected is None:
+            return "hold"
+        stamp, order, _ = candidates[selected]
+        return selected, stamp, order
 
     def _loss_limit(self, conn, portfolio: Portfolio, now) -> str | None:
         broker_equity = portfolio.equity
@@ -341,21 +364,27 @@ class DemoCycle:
         """, [peak, baseline, today, rule, MODE])
         conn.execute("""
             INSERT INTO portfolio_snapshots (snapshot_at, mode, strategy_id, cash, equity,
-                n_positions, peak_equity, drawdown_pct, pnl_day)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+                n_positions, peak_equity, drawdown_pct, pnl_day, pnl_total)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
         """, [now, MODE, STRATEGY, portfolio.credit, broker_equity, len(portfolio.positions),
-              peak, drawdown, broker_equity - baseline])
+              peak, drawdown, broker_equity - baseline, broker_equity - anchor])
         if rule is not None:
             return rule
-        if day_loss + self.policy.reserve > daily_cap:
+        open_exposure = max(0, broker_equity - portfolio.credit)
+        worst_case = open_exposure + len(portfolio.positions) * self.policy.cost_reserve_usd + self.policy.reserve
+        if day_loss + worst_case > daily_cap:
             return "daily_loss_headroom"
-        if project_equity - self.policy.reserve <= drawdown_floor:
+        if project_equity - worst_case <= drawdown_floor:
             return "drawdown_headroom"
         return None
 
     def _budget_allows(self, conn, now) -> bool:
         # Presupuesto bruto acumulado. Las ventas, los beneficios y los
         # rechazos no reponen el presupuesto automáticamente.
+        daily = self.policy.daily_budget_usd
+        cumulative = self.policy.total_budget_usd
+        if daily is None and cumulative is None:
+            return True
         day, total = conn.execute("""
             SELECT coalesce(sum(reserved) FILTER (WHERE submitted_at >= date_trunc('day', ?::TIMESTAMP)), 0),
                    coalesce(sum(reserved), 0)
@@ -367,8 +396,8 @@ class DemoCycle:
                   AND status <> 'cancelled'
             )
         """, [now, self.policy.cost_reserve_usd, MODE]).fetchone()
-        return (day + self.policy.reserve <= self.policy.daily_budget_usd
-                and total + self.policy.reserve <= self.policy.total_budget_usd)
+        return ((daily is None or day + self.policy.reserve <= daily)
+                and (cumulative is None or total + self.policy.reserve <= cumulative))
 
 
 def _require_variables(*names: str) -> None:
