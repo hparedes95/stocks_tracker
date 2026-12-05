@@ -486,6 +486,38 @@ def test_dashboard_halts_demo_and_retains_uncertain_dispatch(warehouse, tmp_path
         ]
 
 
+def test_dashboard_shows_demo_decisions_and_distinguishes_confirmed_orders(warehouse):
+    with db.connect() as conn:
+        conn.executemany("""
+            INSERT INTO decision_log (decision_id, run_id, logged_at, mode, ticker, decision, reason_code)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, [
+            ("demo", "cycle-demo", NOW, demo_dispatch.MODE, BTC, "HOLD", "no_signal"),
+            ("simulation", "cycle-simulation", NOW, engine.MODE, "ETH-USD", "BUY", "positive_momentum"),
+        ])
+        conn.executemany("""
+            INSERT INTO orders (client_order_id, mode, ticker, side, status, raw, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, [
+            ("demo-filled", demo_dispatch.MODE, BTC, "buy", "filled", '{"order":{"action":"BUY"}}', NOW),
+            ("demo-pending", demo_dispatch.MODE, BTC, "sell", "acknowledged", '{"order":{"action":"CLOSE"}}',
+             NOW + timedelta(seconds=1)),
+            ("simulation", engine.MODE, "ETH-USD", "buy", "filled", None, NOW),
+        ])
+
+    page = AppTest.from_file(str(project_root() / "src/stocks_tracker/app/pages/16_toshi.py")).run()
+    assert not page.exception
+    assert any("Última evaluación · 2026-12-04 12:00:00 UTC" in caption.value for caption in page.caption)
+    decisions = next(tab for tab in page.tabs if tab.label == "Decisiones Demo").dataframe[0].value
+    assert decisions[["Activo", "Decisión", "Motivo"]].to_dict("records") == [
+        {"Activo": BTC, "Decisión": "HOLD", "Motivo": "no_signal"},
+    ]
+    orders = next(tab for tab in page.tabs if tab.label == "Órdenes Demo").dataframe[0].value
+    assert list(orders[["Activo", "Operación", "Estado"]].itertuples(index=False, name=None)) == [
+        (BTC, "Cerrar posición", "Recibida por eToro"), (BTC, "Abrir largo", "Confirmada por eToro"),
+    ]
+
+
 def test_local_gateway_bypasses_proxy_and_rejects_nonlocal_cleartext(monkeypatch):
     gateway = demo_dispatch.OpenClawDemo("http://127.0.0.1:18789", "fixture")
     with pytest.raises(ValueError):
