@@ -97,6 +97,8 @@ Verificar que el gestor del usuario se mantiene activo tras cerrar sesión de ac
 
 ## Parada, incidentes y reversión
 
+En el servicio diario de actualización de datos, `Environment=STOCKS_TRACKER_DB_WAIT_ON_LOCK=1` permite esperar hasta 30 segundos al abrir DuckDB si otra tarea lo tiene ocupado. Solo se reintenta la apertura antes de ejecutar consultas o escrituras. Si el bloqueo sigue activo, el servicio conserva el código temporal 75. Verificarlo con el panel abierto antes de habilitar el temporizador diario.
+
 La **Parada de emergencia Demo** del panel o `python -m stocks_tracker.toshi.run_demo --halt` bloquea nuevos envíos y cancela las órdenes locales sin reclamar. Los envíos ya iniciados siguen sujetos a conciliación. Conservar el temporizador si se quiere seguir consultando esos envíos durante la parada. Para detener también las consultas, deshabilitar el temporizador tras revisar los pendientes.
 
 Un cierre con acuse perdido sin ID, una ejecución parcial, una posición no reconocida o una posición que desaparece de la cartera por un cierre externo requieren revisión. El motor bloquea nuevos envíos ante esas discrepancias. Conservar los UUID y el diario. Verificar el estado en eToro antes de cualquier reactivación.
