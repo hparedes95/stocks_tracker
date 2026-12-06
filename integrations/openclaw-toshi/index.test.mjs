@@ -150,9 +150,9 @@ test("shorts and leveraged longs require eligible Demo products and a cost previ
   const transport = async (url, options) => {
     if (url.endsWith("/eligibility")) {
       assert.deepEqual(JSON.parse(options.body), { instrumentIds: [101], currency: "USD" });
-      return { status: 200, json: async () => ({ currency: "USD", eligibilities: [{
+      return { status: 200, json: async () => ({ currency: "usd", eligibilities: [{
         instrumentId: 101, minPositionExposure: 10, allowOpenPosition: true, allowClosePosition: true,
-        allowedOrderQuantityType: "Both", leverageConfigs: [{
+        allowedOrderQuantityType: "both", leverageConfigs: [{
           direction, settlementType: "CFD", isPotential: false, allowStopLossTakeProfit: true,
           leverageValues: [2], minPositionAmount: 10,
         }],
@@ -160,7 +160,7 @@ test("shorts and leveraged longs require eligible Demo products and a cost previ
     }
     if (url.endsWith("/costs")) {
       assert.equal(JSON.parse(options.body).leverage, 2);
-      return { status: 200, json: async () => ({ instrumentId: 101, costs: [{ currency: "USD", value: cost }] }) };
+      return { status: 200, json: async () => ({ instrumentId: 101, costs: [{ currency: "usd", value: cost }] }) };
     }
     if (url.endsWith("/pnl")) {
       return { status: 200, json: async () => ({ clientPortfolio: {

@@ -88,7 +88,9 @@ class CashEligibility(BaseModel):
 
 
 class EtoroDemoMarket(EtoroDemoLookup):
-    def eligible_cash_instruments(self, symbols: list[str]) -> dict[str, CashEligibility] | None:
+    def eligible_cash_instruments(
+        self, symbols: list[str], *, exclusions: dict[str, str] | None = None,
+    ) -> dict[str, CashEligibility] | None:
         if not symbols:
             return {}
         try:
@@ -100,9 +102,10 @@ class EtoroDemoMarket(EtoroDemoLookup):
             if response.status_code != 200:
                 return None
             data = response.json()
-            if data["currency"] != "USD" or not isinstance(data["eligibilities"], list):
+            if str(data["currency"]).upper() != "USD" or not isinstance(data["eligibilities"], list):
                 return None
             eligible = {}
+            rejected = {}
             seen = set()
             for item in data["eligibilities"]:
                 symbol = item["symbol"]
@@ -111,25 +114,43 @@ class EtoroDemoMarket(EtoroDemoLookup):
                 if symbol in seen:
                     return None
                 seen.add(symbol)
-                if (item.get("allowOpenPosition") is not True or item.get("allowClosePosition") is not True
-                        or item.get("allowedOrderQuantityType") not in ("Both", "Amount")):
+                configs = item.get("leverageConfigs")
+                if not isinstance(configs, list):
+                    rejected[symbol] = "product_data_unavailable"
                     continue
-                products = [product for product in item["leverageConfigs"]
-                            if product.get("direction") == "LONG"
+                products = [product for product in configs
+                            if isinstance(product, dict) and str(product.get("direction")).upper() == "LONG"
                             and str(product.get("settlementType")).lower() == "real"
-                            and 1 in product["leverageValues"]
-                            and product.get("isPotential") is False
-                            and product.get("allowStopLossTakeProfit") is True]
-                if len(products) == 1:
-                    product = products[0]
-                    eligible[symbol] = CashEligibility(
-                        instrument_id=item["instrumentId"], minimum_margin_usd=product["minPositionAmount"],
-                        minimum_exposure_usd=item["minPositionExposure"],
-                        min_stop_loss_pct=product.get("minStopLossPercentage"),
-                        max_stop_loss_pct=product.get("maxStopLossPercentage"),
-                        min_take_profit_pct=product.get("minTakeProfitPercentage"),
-                        max_take_profit_pct=product.get("maxTakeProfitPercentage"),
-                    )
+                            and isinstance(product.get("leverageValues"), list)
+                            and 1 in product["leverageValues"]]
+                available = [product for product in products if product.get("isPotential") is False]
+                protected = [product for product in available if product.get("allowStopLossTakeProfit") is True]
+                if not products:
+                    rejected[symbol] = "no_cash_long_x1"
+                elif not available:
+                    rejected[symbol] = "product_potential_only"
+                elif len(protected) != 1:
+                    rejected[symbol] = "protection_unverified" if not protected else "ambiguous_product"
+                elif item.get("allowOpenPosition") is not True or item.get("allowClosePosition") is not True:
+                    rejected[symbol] = "opening_or_closing_disabled"
+                elif str(item.get("allowedOrderQuantityType")).lower() not in ("both", "amount"):
+                    rejected[symbol] = "amount_entry_unverified"
+                else:
+                    product = protected[0]
+                    try:
+                        eligible[symbol] = CashEligibility(
+                            instrument_id=item.get("instrumentId"), minimum_margin_usd=product.get("minPositionAmount"),
+                            minimum_exposure_usd=item.get("minPositionExposure"),
+                            min_stop_loss_pct=product.get("minStopLossPercentage"),
+                            max_stop_loss_pct=product.get("maxStopLossPercentage"),
+                            min_take_profit_pct=product.get("minTakeProfitPercentage"),
+                            max_take_profit_pct=product.get("maxTakeProfitPercentage"),
+                        )
+                    except ValidationError:
+                        rejected[symbol] = "invalid_product_details"
+            if exclusions is not None:
+                exclusions.update((symbol, rejected.get(symbol, "not_returned"))
+                                  for symbol in symbols if symbol not in eligible)
             return eligible
         except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
             return None

@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+from collections import Counter
 from contextlib import contextmanager
 
 from ..core import db
@@ -69,11 +70,13 @@ def main() -> int:
             with db.connect(read_only=True) as conn:
                 ranking = ranked_equities(conn, utcnow())
             symbols = list(ranking)[:100]
-            eligible = configured_cycle().broker.eligible_cash_instruments(symbols)
+            exclusions = {}
+            eligible = configured_cycle().broker.eligible_cash_instruments(symbols, exclusions=exclusions)
             if eligible is None:
                 return _report_check("eToro no confirmó la elegibilidad de los productos", "")
             print(json.dumps({
-                "checked": len(symbols), "ranked": len(ranking), "candidates": [
+                "checked": len(symbols), "ranked": len(ranking), "excluded_by_reason": Counter(exclusions.values()),
+                "excluded_symbols": exclusions, "candidates": [
                     {"ticker": ticker, "score": ranking[ticker][0], "ranking_date": ranking[ticker][1].isoformat(),
                      **eligible[ticker].model_dump()} for ticker in symbols if ticker in eligible
                 ],

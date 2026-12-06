@@ -122,16 +122,16 @@ async function productAllows(http, env, order, body, costLimit) {
       preview("eligibility", { instrumentIds: [order.instrument_id], currency: "USD" }),
       preview("costs", body),
     ]);
-    if (eligibility.currency !== "USD" || eligibility.eligibilities.length !== 1) return false;
+    if (eligibility.currency?.toUpperCase() !== "USD" || eligibility.eligibilities.length !== 1) return false;
     const [instrument] = eligibility.eligibilities;
     if (instrument.instrumentId !== order.instrument_id
         || instrument.allowOpenPosition !== true || instrument.allowClosePosition !== true
-        || !["Both", "Amount"].includes(instrument.allowedOrderQuantityType)
+        || !["both", "amount"].includes(instrument.allowedOrderQuantityType?.toLowerCase())
         || !Number.isFinite(instrument.minPositionExposure) || instrument.minPositionExposure < 0
         || order.usd * order.leverage < instrument.minPositionExposure) return false;
     const direction = order.action === "SELL" ? "SHORT" : "LONG";
     const supported = instrument.leverageConfigs.some((product) => (
-      product.direction === direction && product.settlementType.toLowerCase() === order.settlement
+      product.direction?.toUpperCase() === direction && product.settlementType.toLowerCase() === order.settlement
       && product.isPotential === false && product.allowStopLossTakeProfit === true
       && product.leverageValues.includes(order.leverage)
       && Number.isFinite(product.minPositionAmount) && product.minPositionAmount >= 0
@@ -139,7 +139,7 @@ async function productAllows(http, env, order, body, costLimit) {
     ));
     if (!supported || estimate.instrumentId !== order.instrument_id || !Array.isArray(estimate.costs)
         || !estimate.costs.length || !estimate.costs.every(
-          (cost) => cost.currency === "USD" && Number.isFinite(cost.value),
+          (cost) => cost.currency?.toUpperCase() === "USD" && Number.isFinite(cost.value),
         )) return false;
     return estimate.costs.reduce((sum, cost) => sum + Math.abs(cost.value), 0) <= costLimit;
   } catch {
