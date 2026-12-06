@@ -6,12 +6,13 @@ import hashlib
 import hmac
 import json
 import os
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
+from typing import NamedTuple
 from time import monotonic, sleep
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from pydantic import (
     BaseModel,
@@ -197,6 +198,17 @@ def _owned(conn) -> list:
     """, [MODE]).fetchall()
 
 
+class HistoryPosition(NamedTuple):
+    ticker: str
+    instrument: int
+    position_id: int
+    units: float
+    entry: float
+    broker_order_id: str | None
+    filled_at: datetime | None
+    short: bool = False
+
+
 class DemoCycle:
     def __init__(self, policy: Policy, gateway: OpenClawDemo, broker: EtoroDemoMarket,
                  *, binding: str, provider=None):
@@ -277,6 +289,11 @@ class DemoCycle:
             emit("toshi.demo_broker_data_unavailable", level="warning", reason="portfolio")
             return "broker_data_unavailable"
 
+        with db.connect(read_only=True) as conn:
+            history_owned = self._history_owned(conn)
+        if not portfolio.busy and self._reconcile_broker_closes(history_owned, portfolio, utcnow()):
+            return "reconciled"
+
         attempts = []
         for attempt in range(MAX_QUOTE_ATTEMPTS):
             if attempt:
@@ -314,6 +331,68 @@ class DemoCycle:
                             cost_reserve_usd=self.policy.order_cost_reserve(order.usd)
                             if isinstance(order, Buy) else None)
         return dispatch(reference, self.gateway, stop_file=self.policy.stop_file)
+
+    @staticmethod
+    def _history_owned(conn):
+        return [HistoryPosition(*row) for row in conn.execute(
+            """SELECT b.ticker, (b.raw::JSON->'order'->>'instrument_id')::BIGINT,
+                (b.raw::JSON->'verified_fill'->>'position_id')::BIGINT,
+                b.filled_qty, b.filled_avg_price, b.broker_order_id, b.filled_at
+            FROM orders b WHERE b.mode=? AND b.side='buy' AND b.status='filled'
+            AND NOT EXISTS (SELECT 1 FROM orders c WHERE c.mode=b.mode
+              AND c.side='sell' AND c.status='filled'
+              AND (c.raw::JSON->'verified_fill'->>'position_id') =
+                  (b.raw::JSON->'verified_fill'->>'position_id'))""", [MODE]).fetchall()]
+
+    def _reconcile_broker_closes(self, owned, portfolio, now):
+        observed = {position.positionID for position in portfolio.positions}
+        missing = [position for position in owned if position.position_id not in observed
+                   and position.filled_at is not None and position.broker_order_id is not None]
+        if not missing:
+            return False
+        oldest = min(position.filled_at.date() for position in missing)
+        history = self.broker.closed_trades(max(oldest, now.date() - timedelta(days=364)))
+        matched = []
+        for position in missing:
+            rows = [trade for trade in history if trade.positionId == position.position_id]
+            if len(rows) != 1:
+                continue
+            trade, = rows
+            closed = trade.closeTimestamp.astimezone(UTC).replace(tzinfo=None)
+            if (str(trade.orderId) == position.broker_order_id and trade.instrumentId == position.instrument
+                    and trade.isBuy != position.short and trade.units == position.units
+                    and trade.openRate == position.entry and position.filled_at <= closed <= now):
+                matched.append((position, trade, closed))
+        if not matched:
+            return False
+        saved = False
+        with transaction() as conn:
+            remaining = set(self._history_owned(conn))
+            for position, trade, closed in matched:
+                if position not in remaining:
+                    continue
+                intent = f"broker_history_close:{position.position_id}"
+                reference = str(uuid5(NAMESPACE_URL, f"{MODE}:{intent}"))
+                side = "buy" if position.short else "sell"
+                close_order = Close(instrument_id=position.instrument, position_id=position.position_id,
+                                    units=position.units)
+                record = json.dumps({"order": close_order.model_dump(exclude_none=True),
+                                     "verified_fill": {"position_id": position.position_id},
+                                     "broker_trade_history": trade.model_dump(mode="json")})
+                order = conn.execute("""
+                    INSERT INTO orders (client_order_id, intent_id, mode, broker, ticker, side, order_type,
+                                       status, filled_qty, filled_avg_price, filled_at, updated_at, raw)
+                    VALUES (?, ?, ?, 'etoro', ?, ?, 'broker_history', 'filled', ?, ?, ?, ?, ?)
+                    ON CONFLICT DO NOTHING RETURNING client_order_id
+                """, [reference, intent, MODE, position.ticker, side, trade.units, trade.closeRate,
+                      closed, now, record]).fetchone()
+                if order:
+                    conn.execute("""
+                        INSERT INTO fills (fill_id, client_order_id, ticker, side, qty, price, filled_at, commission, mode)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                    """, [reference, reference, position.ticker, side, trade.units, trade.closeRate, closed, MODE])
+                    saved = True
+        return saved
 
     def _evaluate(self, quotes, portfolio: Portfolio, market, now):
         bars = fresh_bars(quotes, now)

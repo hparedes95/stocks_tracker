@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC
+from datetime import UTC, date
 from typing import Literal
 from uuid import UUID, uuid4
 
 import requests
-from pydantic import AwareDatetime, BaseModel, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, Field, StrictBool, TypeAdapter, ValidationError
 
 from ..core import db
 from ..core.timeutils import utcnow
@@ -74,6 +74,21 @@ class VerifiedFill(BaseModel):
     occurred: AwareDatetime
 
 
+class ClosedTrade(BaseModel):
+    positionId: PositiveID
+    instrumentId: PositiveID
+    orderId: PositiveID
+    isBuy: StrictBool
+    units: PositiveNumber
+    openRate: PositiveNumber
+    closeRate: PositiveNumber
+    closeTimestamp: AwareDatetime
+    netProfit: float | None = Field(default=None, allow_inf_nan=False)
+
+
+_trade_history = TypeAdapter(list[ClosedTrade])
+
+
 class EtoroDemoLookup:
     def __init__(self, app_key: str, user_key: str, *, account_id: int, customer_id: int):
         if not app_key.strip() or not user_key.strip() or min(account_id, customer_id) <= 0:
@@ -112,6 +127,8 @@ class EtoroDemoLookup:
             if isinstance(order, Buy):
                 raw = self._get("/api/v2/trading/info/demo/orders:lookup",
                                 params={"referenceId": str(reference)})
+                if raw is None and known_id is not None:
+                    raw = self._get("/api/v2/trading/info/demo/orders:lookup", params={"orderId": known_id})
                 if raw is None:
                     return None
                 open_report = _OpenReport.model_validate_json(raw)
@@ -147,6 +164,16 @@ class EtoroDemoLookup:
                                 units=closed.units, price=closed.rate, occurred=closed.occurred)
         except ValidationError:
             return None
+
+    def closed_trades(self, since: date) -> list[ClosedTrade]:
+        raw = self._get("/api/v1/trading/info/demo/trade/history",
+                        params={"minDate": since.isoformat() + "T00:00:00Z", "page": 1, "pageSize": 100})
+        if raw is not None:
+            try:
+                return _trade_history.validate_json(raw)
+            except ValidationError:
+                pass
+        return []
 
     def reconcile(self, reference: UUID) -> bool:
         """Asienta únicamente un fill completo confirmado por la consulta eToro."""
