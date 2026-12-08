@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from datetime import UTC, date
 from typing import Literal
 from uuid import UUID, uuid4
@@ -134,7 +135,12 @@ class EtoroDemoLookup:
                 open_report = _OpenReport.model_validate_json(raw)
                 if (open_report.status.id != 3 or open_report.accountId != self._account_id
                         or open_report.asset.instrumentId != order.instrument_id
-                        or open_report.requestedAmount != order.usd
+                        or not (
+                            Decimal("0")
+                            <= Decimal(str(order.usd))
+                            - Decimal(str(open_report.requestedAmount))
+                            <= Decimal("0.05")
+                        )
                         or open_report.referenceId not in (None, reference)
                         or known_id not in (None, open_report.orderId)
                         or len(open_report.positionExecutions) != 1):
