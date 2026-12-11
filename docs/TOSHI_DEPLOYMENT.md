@@ -114,6 +114,8 @@ Verificar que el gestor del usuario se mantiene activo tras cerrar sesión de ac
 
 ## Parada, incidentes y reversión
 
+La conciliación de una apertura admite hasta cinco céntimos de USD menos en el importe informado cuando el ID de orden de eToro coincide con el acuse guardado. Siguen siendo necesarias la identidad de cuenta y producto y la evidencia de ejecución completa.
+
 En el servicio diario de actualización de datos, `Environment=STOCKS_TRACKER_DB_WAIT_ON_LOCK=1` permite esperar hasta 30 segundos al abrir DuckDB si otra tarea lo tiene ocupado. Solo se reintenta la apertura antes de ejecutar consultas o escrituras. Si el bloqueo sigue activo, el servicio conserva el código temporal 75. Verificarlo con el panel abierto antes de habilitar el temporizador diario.
 
 La **Parada de emergencia Demo** del panel o `python -m stocks_tracker.toshi.run_demo --halt` bloquea nuevos envíos y cancela las órdenes locales sin reclamar. Los envíos ya iniciados siguen sujetos a conciliación. Conservar el temporizador si se quiere seguir consultando esos envíos durante la parada. Para detener también las consultas, deshabilitar el temporizador tras revisar los pendientes.

@@ -507,6 +507,7 @@ def test_demo_recovers_opening_by_order_id_and_external_close_once(warehouse, tm
     reports = [{"positionId": 10, "instrumentId": 101, "orderId": 42, "isBuy": True, "units": 0.1,
                 "openRate": 100, "closeRate": 105, "closeTimestamp": "2026-12-04T13:00:00Z"}]
     lookups = []
+    reported_amount = 10.01
 
     def get(url, *, params=None, **_):
         if url.endswith("/orders:lookup"):
@@ -515,7 +516,7 @@ def test_demo_recovers_opening_by_order_id_and_external_close_once(warehouse, tm
                 return SimpleNamespace(status_code=404)
             assert params == {"orderId": 42}
             data = {"accountId": 1234, "orderId": 42, "status": {"id": 3}, "action": "open",
-                    "transaction": "buy", "requestedAmount": 10,
+                    "transaction": "buy", "requestedAmount": reported_amount,
                     "asset": {"instrumentId": 101, "leverage": 1, "side": "long"},
                     "positionExecutions": [{"positionId": 10, "openingData": {
                         "orderId": 42, "executionTime": "2026-12-04T12:01:00Z", "units": 0.1, "avgPrice": 100,
@@ -537,8 +538,12 @@ def test_demo_recovers_opening_by_order_id_and_external_close_once(warehouse, tm
     runner = demo_cycle.DemoCycle(policy, SimpleNamespace(readiness_problem=lambda *_a, **_kw: None),
                                   demo_market.EtoroDemoMarket("app", "user", account_id=1234, customer_id=44),
                                   binding="fixture", provider=SimpleNamespace(fetch_quotes=lambda *_a, **_kw: pd.DataFrame()))
+    assert runner.run() == "awaiting_reconciliation"
+    reported_amount = 9.94
+    assert runner.run() == "awaiting_reconciliation"
+    reported_amount = 9.96
     assert runner.run() == "reconciled"
-    assert lookups == [{"referenceId": str(reference)}, {"orderId": 42}]
+    assert lookups == [{"referenceId": str(reference)}, {"orderId": 42}] * 3
     reports[0]["units"] = 0.05
     assert runner.run() == "position_mismatch"
     reports[0]["units"] = 0.1

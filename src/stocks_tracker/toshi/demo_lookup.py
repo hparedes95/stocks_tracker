@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, date
+from decimal import Decimal
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -14,6 +15,8 @@ from ..core import db
 from ..core.timeutils import utcnow
 from .demo_dispatch import MODE, Leverage, OpenOrder, PositiveID, PositiveNumber, Sell, _order
 from .storage import transaction
+
+_MAX_REPORTED_AMOUNT_SHORTFALL = Decimal("0.05")
 
 
 class _Status(BaseModel):
@@ -134,13 +137,17 @@ class EtoroDemoLookup:
                     return None
                 open_report = _OpenReport.model_validate_json(raw)
                 short = isinstance(order, Sell)
+                shortfall = Decimal(str(order.usd)) - Decimal(str(open_report.requestedAmount))
+                amount_matches = shortfall == 0 or (
+                    known_id == open_report.orderId and 0 < shortfall <= _MAX_REPORTED_AMOUNT_SHORTFALL
+                )
                 if (open_report.status.id != 3 or open_report.accountId != self._account_id
                         or open_report.asset.instrumentId != order.instrument_id
                         or open_report.transaction != ("sellShort" if short else "buy")
                         or open_report.asset.side != ("short" if short else "long")
                         or open_report.asset.leverage != (order.leverage or 1)
                         or (order.settlement is not None and open_report.asset.settlementType != order.settlement)
-                        or open_report.requestedAmount != order.usd
+                        or not amount_matches
                         or open_report.referenceId not in (None, reference)
                         or known_id not in (None, open_report.orderId)
                         or len(open_report.positionExecutions) != 1):
