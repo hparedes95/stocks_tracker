@@ -591,6 +591,29 @@ def test_dashboard_shows_demo_decisions_and_distinguishes_confirmed_orders(wareh
     ]
 
 
+def test_dashboard_reads_broker_positions_even_with_empty_journal(warehouse, monkeypatch):
+    from stocks_tracker.toshi.demo_market import EtoroDemoMarket, Portfolio
+
+    monkeypatch.setenv("TOSHI_ETORO_APP_KEY", "demo-app-fixture")
+    monkeypatch.setenv("TOSHI_ETORO_USER_KEY", "demo-user-fixture")
+    monkeypatch.setattr(demo_cycle, "configured_policy", lambda: SimpleNamespace(
+        account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202},
+    ))
+    portfolio = Portfolio.model_validate({
+        "credit": 800.0, "orders": [], "ordersForOpen": [], "ordersForClose": [],
+        "positions": [
+            {"positionID": 1, "instrumentID": 101, "units": 0.02},
+            {"positionID": 2, "instrumentID": 202, "units": 0.7},
+        ],
+    })
+    monkeypatch.setattr(EtoroDemoMarket, "portfolio", lambda self: portfolio)
+    page = AppTest.from_file(str(project_root() / "src/stocks_tracker/app/pages/16_toshi.py")).run()
+    next(button for button in page.button if button.label == "Consultar cartera de eToro Demo").click().run()
+    assert not page.exception
+    assert page.tabs[0].dataframe[0].value["Activo"].tolist() == [BTC, "ETH-USD"]
+    assert any("El diario local registra cero" in caption.value for caption in page.caption)
+
+
 def test_local_gateway_bypasses_proxy_and_rejects_nonlocal_cleartext(monkeypatch):
     gateway = demo_dispatch.OpenClawDemo("http://127.0.0.1:18789", "fixture")
     with pytest.raises(ValueError):

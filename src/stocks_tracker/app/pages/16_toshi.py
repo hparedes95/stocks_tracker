@@ -1,5 +1,8 @@
 """Panel de Toshi."""
 
+import os
+from datetime import UTC, datetime
+
 import streamlit as st
 from duckdb import TransactionException
 
@@ -7,6 +10,30 @@ from stocks_tracker.app.components.design import page_header
 from stocks_tracker.app.runtime_reads import prepare_schema
 from stocks_tracker.core.db import AlmacenOcupado, connect
 from stocks_tracker.toshi import demo_cycle, demo_dispatch
+from stocks_tracker.toshi.demo_market import EtoroDemoMarket
+
+
+def read_demo_positions():
+    policy = demo_cycle.configured_policy()
+    market = EtoroDemoMarket(
+        os.environ["TOSHI_ETORO_APP_KEY"], os.environ["TOSHI_ETORO_USER_KEY"],
+        account_id=policy.account_id, customer_id=policy.customer_id,
+    )
+    portfolio = market.portfolio()
+    if portfolio is None:
+        return None
+    names = {instrument_id: ticker for ticker, instrument_id in policy.instruments.items()}
+    return datetime.now(UTC), [
+        {
+            "Activo": names.get(position.instrumentID, f"Instrumento {position.instrumentID}"),
+            "ID posición": str(position.positionID),
+            "Lado": {True: "Largo", False: "Corto"}.get(position.isBuy, "—"),
+            "Unidades": position.units,
+            "Importe (USD)": position.amount,
+            "P/G sin realizar (USD)": position.unrealizedPnL.pnL if position.unrealizedPnL else None,
+        }
+        for position in portfolio.positions
+    ]
 
 page_header("Toshi · eToro Demo", section="Análisis y decisiones")
 
@@ -96,8 +123,30 @@ positions_tab, demo_orders_tab, demo_decisions_tab = st.tabs(
     ["Posiciones abiertas", "Órdenes Demo", "Decisiones Demo"]
 )
 with positions_tab:
+    if st.button("Consultar cartera de eToro Demo"):
+        try:
+            snapshot = read_demo_positions()
+        except (demo_cycle.ConfigurationError, KeyError, ValueError):
+            st.warning("El servicio web necesita la configuración de lectura Demo para consultar la cartera.")
+        else:
+            if snapshot is None:
+                st.warning("eToro Demo no devolvió la cartera. Se conserva la última consulta de esta sesión.")
+            else:
+                st.session_state["toshi_demo_positions"] = snapshot
+    snapshot = st.session_state.get("toshi_demo_positions")
+    if snapshot is None:
+        st.caption("Pulsa Consultar cartera para ver las posiciones de la cuenta Demo directamente desde eToro.")
+    else:
+        observed_at, broker_positions = snapshot
+        st.caption(f"Cartera de eToro Demo consultada · {observed_at:%Y-%m-%d %H:%M:%S} UTC")
+        if broker_positions:
+            st.dataframe(broker_positions, hide_index=True)
+        else:
+            st.caption("eToro Demo devolvió cero posiciones abiertas.")
+
+    st.markdown("**Diario local de Toshi**")
     if demo_positions.empty:
-        st.caption("No hay posiciones abiertas de Toshi registradas en eToro Demo.")
+        st.caption("El diario local registra cero posiciones abiertas.")
     else:
         st.dataframe(demo_positions, hide_index=True)
 with demo_decisions_tab:

@@ -123,3 +123,12 @@ La **Parada de emergencia Demo** del panel o `python -m stocks_tracker.toshi.run
 Cuando una posición propia deja de figurar en la cartera, el motor consulta el historial autenticado y asienta el cierre si coinciden la apertura, la posición, el instrumento, la dirección, las unidades y el precio de apertura. Usa una clave local estable y deja vacío el ID de orden de cierre si el historial solo informa el de apertura. Si faltan pruebas, hay una ejecución parcial o una posición ajena, el motor bloquea nuevos envíos. Conservar los UUID y el diario. [Historial de eToro Demo](https://api-portal.etoro.com/api-reference/trading--demo/list-trading-history)
 
 Para revertir el código, detener los ciclos y conciliar los pendientes. Si la revisión anterior carece de soporte para una posición corta o apalancada que sigue abierta, revisarla y cerrarla con la revisión compatible antes de volver a la anterior. Conservar las tablas y filas `toshi_simulated` y `toshi_etoro_demo` para auditoría. El comando `--verify-backups` de `core.db` comprueba las copias de migración antes de plantear una restauración completa.
+
+### Consulta de posiciones desde el panel
+
+El botón **Consultar cartera de eToro Demo** hace un GET al endpoint de cartera
+Demo usando `TOSHI_DEMO_POLICY`, `TOSHI_ETORO_APP_KEY` y `TOSHI_ETORO_USER_KEY`
+del entorno privado del servicio web. Usa las credenciales de lectura de la
+misma cuenta Demo y conserva el resultado y su hora en la sesión del navegador.
+El botón no requiere el secreto de OpenClaw ni permisos de envío. La tabla
+**Diario local de Toshi** sigue mostrando lo registrado por el motor.
