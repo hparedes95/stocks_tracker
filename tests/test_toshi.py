@@ -929,12 +929,13 @@ def test_demo_selects_net_cost_leverage_and_reconciles_both_directions(warehouse
         )
 
 
-def test_equity_eligibility_queries_demo_without_dispatch(monkeypatch):
+@pytest.mark.parametrize(("quantity_type", "accepted"), [("all", True), ("amountOnly", True), ("unitsOnly", False)])
+def test_equity_eligibility_queries_demo_without_dispatch(monkeypatch, quantity_type, accepted):
     def eligibility(url, *, json, **_):
         assert url == "https://public-api.etoro.com/api/v2/trading/info/demo/eligibility"
         assert json == {"symbols": ["ACME", "FUND", "OTHER"], "currency": "USD"}
         base = {"allowOpenPosition": True, "allowClosePosition": True,
-                "allowedOrderQuantityType": "Both", "minPositionExposure": 10}
+                "allowedOrderQuantityType": quantity_type, "minPositionExposure": 10}
         product = {"direction": "LONG", "settlementType": "REAL", "leverageValues": [1],
                    "isPotential": False, "allowStopLossTakeProfit": True, "minPositionAmount": 10}
         return SimpleNamespace(status_code=200, json=lambda: {
@@ -949,9 +950,13 @@ def test_equity_eligibility_queries_demo_without_dispatch(monkeypatch):
     broker = demo_market.EtoroDemoMarket("app", "user", account_id=1234, customer_id=44)
     exclusions = {}
     result = broker.eligible_cash_instruments(["ACME", "FUND", "OTHER"], exclusions=exclusions)
-    assert set(result) == {"ACME"}
-    assert result["ACME"].instrument_id == 303
-    assert exclusions == {"FUND": "no_cash_long_x1", "OTHER": "not_returned"}
+    assert set(result) == ({"ACME"} if accepted else set())
+    assert exclusions["FUND"] == "no_cash_long_x1"
+    assert exclusions["OTHER"] == "not_returned"
+    if accepted:
+        assert result["ACME"].instrument_id == 303
+    else:
+        assert exclusions["ACME"] == "amount_entry_unverified"
 
 
 def test_demo_quote_parser_keeps_valid_assets_when_other_quotes_are_invalid(monkeypatch):

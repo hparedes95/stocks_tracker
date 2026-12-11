@@ -133,7 +133,7 @@ class EtoroDemoMarket(EtoroDemoLookup):
                     rejected[symbol] = "protection_unverified" if not protected else "ambiguous_product"
                 elif item.get("allowOpenPosition") is not True or item.get("allowClosePosition") is not True:
                     rejected[symbol] = "opening_or_closing_disabled"
-                elif str(item.get("allowedOrderQuantityType")).lower() not in ("both", "amount"):
+                elif str(item.get("allowedOrderQuantityType")).lower() not in ("all", "amountonly", "both", "amount"):
                     rejected[symbol] = "amount_entry_unverified"
                 else:
                     product = protected[0]

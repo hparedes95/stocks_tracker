@@ -146,13 +146,14 @@ test("shorts and leveraged longs require eligible Demo products and a cost previ
   let cost = 0.1;
   let credit = 2000;
   let direction = "SHORT";
+  let quantityType = "all";
   const orders = [];
   const transport = async (url, options) => {
     if (url.endsWith("/eligibility")) {
       assert.deepEqual(JSON.parse(options.body), { instrumentIds: [101], currency: "USD" });
       return { status: 200, json: async () => ({ currency: "usd", eligibilities: [{
         instrumentId: 101, minPositionExposure: 10, allowOpenPosition: true, allowClosePosition: true,
-        allowedOrderQuantityType: "both", leverageConfigs: [{
+        allowedOrderQuantityType: quantityType, leverageConfigs: [{
           direction, settlementType: "CFD", isPotential: false, allowStopLossTakeProfit: true,
           leverageValues: [2], minPositionAmount: 10,
         }],
@@ -190,6 +191,9 @@ test("shorts and leveraged longs require eligible Demo products and a cost previ
   direction = "LONG";
   assert.equal((await invoke(transport, short, env)).body.error, "product_unavailable");
   const long = { ...short, action: "BUY", stop_loss: 97, take_profit: 105 };
+  quantityType = "unitsOnly";
+  assert.equal((await invoke(transport, long, env)).body.error, "product_unavailable");
+  quantityType = "amountOnly";
   assert.equal((await invoke(transport, long, env)).status, 202);
   assert.equal(orders[1].transaction, "buy");
   assert.equal(orders.length, 2);

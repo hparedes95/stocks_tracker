@@ -126,7 +126,7 @@ async function productAllows(http, env, order, body, costLimit) {
     const [instrument] = eligibility.eligibilities;
     if (instrument.instrumentId !== order.instrument_id
         || instrument.allowOpenPosition !== true || instrument.allowClosePosition !== true
-        || !["both", "amount"].includes(instrument.allowedOrderQuantityType?.toLowerCase())
+        || !["all", "amountonly", "both", "amount"].includes(instrument.allowedOrderQuantityType?.toLowerCase())
         || !Number.isFinite(instrument.minPositionExposure) || instrument.minPositionExposure < 0
         || order.usd * order.leverage < instrument.minPositionExposure) return false;
     const direction = order.action === "SELL" ? "SHORT" : "LONG";
