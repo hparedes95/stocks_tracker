@@ -477,7 +477,8 @@ def test_dashboard_halts_demo_and_retains_uncertain_dispatch(warehouse, tmp_path
         ]
 
 
-def test_demo_recovers_opening_by_order_id_and_external_close_once(warehouse, tmp_path, monkeypatch):
+@pytest.mark.parametrize("claimed_close", [False, True])
+def test_demo_recovers_opening_and_history_close_once(warehouse, tmp_path, monkeypatch, claimed_close):
     for module in (demo_cycle, demo_dispatch, demo_lookup):
         monkeypatch.setattr(module, "utcnow", lambda: NOW + timedelta(hours=2))
     policy = demo_cycle.Policy(
@@ -533,8 +534,22 @@ def test_demo_recovers_opening_by_order_id_and_external_close_once(warehouse, tm
     reported_amount = 9.96
     assert runner.run() == "reconciled"
     assert lookups == [{"orderId": 42}] * 3
+    if claimed_close:
+        reference = demo_dispatch.enqueue(
+            "close-without-receipt", demo_dispatch.Close(instrument_id=101, position_id=10, units=0.1),
+            expires_at=NOW + timedelta(hours=3),
+        )
+        with db.connect() as conn:
+            conn.execute("""
+                UPDATE orders SET status = 'claimed', submitted_at = ? WHERE client_order_id = ?
+            """, [NOW + timedelta(minutes=30), str(reference)])
     reports[0]["units"] = 0.05
-    assert runner.run() == "position_mismatch"
+    assert runner.run() == ("awaiting_reconciliation" if claimed_close else "position_mismatch")
+    if claimed_close:
+        reports[0]["closeTimestamp"] = "2026-12-04T12:15:00Z"
+        reports[0]["units"] = 0.1
+        assert runner.run() == "awaiting_reconciliation"
+        reports[0]["closeTimestamp"] = "2026-12-04T13:00:00Z"
     reports[0]["units"] = 0.1
     assert runner.run() == "reconciled"
     assert runner.run() == "hold"
