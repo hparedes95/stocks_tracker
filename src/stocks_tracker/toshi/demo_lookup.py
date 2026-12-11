@@ -12,6 +12,7 @@ import requests
 from pydantic import AwareDatetime, BaseModel, Field, StrictBool, TypeAdapter, ValidationError
 
 from ..core import db
+from ..core.observability import emit
 from ..core.timeutils import utcnow
 from .demo_dispatch import MODE, Leverage, OpenOrder, PositiveID, PositiveNumber, Sell, _order
 from .storage import transaction
@@ -127,14 +128,21 @@ class EtoroDemoLookup:
             return None
         order = _order.validate_python(json.loads(row[0])["order"])
         known_id = int(row[1]) if row[1] else None
+
+        def pending(reason: str) -> None:
+            emit("toshi.demo_reconciliation_pending", level="warning", reason=reason,
+                 reference=str(reference), broker_order_id=known_id, action=order.action)
+
         try:
             if isinstance(order, OpenOrder):
+                params = {"orderId": known_id} if known_id is not None else {"referenceId": str(reference)}
                 raw = self._get("/api/v2/trading/info/demo/orders:lookup",
-                                params={"referenceId": str(reference)})
+                                params=params)
                 if raw is None and known_id is not None:
-                    raw = self._get("/api/v2/trading/info/demo/orders:lookup", params={"orderId": known_id})
+                    raw = self._get("/api/v2/trading/info/demo/orders:lookup",
+                                    params={"referenceId": str(reference)})
                 if raw is None:
-                    return None
+                    return pending("open_report_unavailable")
                 open_report = _OpenReport.model_validate_json(raw)
                 short = isinstance(order, Sell)
                 shortfall = Decimal(str(order.usd)) - Decimal(str(open_report.requestedAmount))
@@ -151,32 +159,34 @@ class EtoroDemoLookup:
                         or open_report.referenceId not in (None, reference)
                         or known_id not in (None, open_report.orderId)
                         or len(open_report.positionExecutions) != 1):
-                    return None
+                    if open_report.status.id != 3:
+                        return pending("opening_not_filled")
+                    return pending("opening_report_mismatch" if amount_matches else "opening_amount_mismatch")
                 position, = open_report.positionExecutions
                 fill = position.openingData
                 if fill.orderId != open_report.orderId:
-                    return None
+                    return pending("opening_execution_order_mismatch")
                 return VerifiedFill(broker_order_id=open_report.orderId,
                                     position_id=position.positionId, units=fill.units,
                                     price=fill.avgPrice, occurred=fill.executionTime)
             if known_id is None:
-                return None
+                return pending("missing_close_order_id")
             raw = self._get(f"/api/v1/trading/info/demo/close-orders/{known_id}")
             if raw is None:
-                return None
+                return pending("close_report_unavailable")
             close_report = _CloseReport.model_validate_json(raw)
             if (close_report.statusID != 3 or close_report.CID != self._customer_id
                     or close_report.instrumentID != order.instrument_id
                     or close_report.orderID != known_id or close_report.referenceID not in (None, reference)
                     or len(close_report.positions) != 1):
-                return None
+                return pending("closing_not_filled" if close_report.statusID != 3 else "closing_report_mismatch")
             closed, = close_report.positions
             if closed.positionID != order.position_id or closed.units != order.units:
-                return None
+                return pending("closing_position_or_units_mismatch")
             return VerifiedFill(broker_order_id=known_id, position_id=closed.positionID,
                                 units=closed.units, price=closed.rate, occurred=closed.occurred)
         except ValidationError:
-            return None
+            return pending("invalid_broker_report")
 
     def closed_trades(self, since: date) -> list[ClosedTrade]:
         raw = self._get("/api/v1/trading/info/demo/trade/history",

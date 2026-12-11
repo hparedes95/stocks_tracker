@@ -532,7 +532,7 @@ def test_demo_recovers_opening_by_order_id_and_external_close_once(warehouse, tm
     assert runner.run() == "awaiting_reconciliation"
     reported_amount = 9.96
     assert runner.run() == "reconciled"
-    assert lookups == [{"referenceId": str(reference)}, {"orderId": 42}] * 3
+    assert lookups == [{"orderId": 42}] * 3
     reports[0]["units"] = 0.05
     assert runner.run() == "position_mismatch"
     reports[0]["units"] = 0.1
@@ -894,7 +894,7 @@ def test_demo_selects_net_cost_leverage_and_reconciles_both_directions(warehouse
                                  "date": clock.now.isoformat() + "Z", "bid": clock.price, "ask": clock.price}
                                 for instrument in (101, 202)]}
         elif url.endswith("/demo/orders:lookup"):
-            assert params == {"referenceId": sent[0]["reference_id"]}
+            assert params == {"orderId": 42}
             data = {"accountId": 1234, "orderId": 42, "status": {"id": 3}, "action": "open",
                     "transaction": "sellShort" if short else "buy", "requestedAmount": 24.5,
                     "asset": {"instrumentId": 101, "leverage": 2, "side": "short" if short else "long",
