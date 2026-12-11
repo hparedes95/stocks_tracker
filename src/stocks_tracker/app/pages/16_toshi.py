@@ -7,19 +7,8 @@ from stocks_tracker.app.components.design import page_header
 from stocks_tracker.app.runtime_reads import prepare_schema
 from stocks_tracker.core.db import AlmacenOcupado, connect
 from stocks_tracker.toshi import demo_cycle, demo_dispatch
-from stocks_tracker.toshi.engine import (
-    FEE_RATE,
-    INITIAL_CASH,
-    MODE,
-    NOTIONAL,
-    STOP_LOSS,
-    TAKE_PROFIT,
-    cash_balance,
-    get_state,
-    set_state,
-)
 
-page_header("Toshi", section="Análisis y decisiones")
+page_header("Toshi · eToro Demo", section="Análisis y decisiones")
 
 recent_decisions_sql = """
     SELECT logged_at AS "Evaluado (UTC)", ticker AS Activo, decision AS "Decisión",
@@ -30,24 +19,11 @@ recent_decisions_sql = """
 try:
     prepare_schema()
     with connect(read_only=True) as db:
-        state = get_state(db)
-        cash = cash_balance(db)
-        positions = db.execute("""
-            SELECT p.ticker AS Activo, p.qty AS Unidades, p.avg_entry_price AS Entrada,
-                   b.price AS "Último precio", b.closed_at AS "Vela UTC"
-            FROM bot_positions p LEFT JOIN toshi_last_bar b USING (ticker)
-            WHERE p.mode = ?
-        """, [MODE]).df()
-        orders = db.execute("""
-            SELECT updated_at AS "Actualizado (UTC)", ticker AS Activo, side AS Lado,
-                   status AS Estado, filled_qty AS Unidades, filled_avg_price AS Precio
-            FROM orders WHERE mode = ? ORDER BY updated_at DESC LIMIT 50
-        """, [MODE]).df()
-        decisions = db.execute(recent_decisions_sql, [MODE]).df()
-        cycle_count, last_cycle = db.execute("""
-            SELECT count(DISTINCT run_id), max(logged_at)
-            FROM decision_log WHERE mode = ?
-        """, [MODE]).fetchone()
+        demo_positions = db.execute("""
+            SELECT ticker AS Activo, qty AS Unidades, avg_entry_price AS Entrada,
+                   opened_at AS "Apertura (UTC)", stop_price AS "Stop"
+            FROM bot_positions WHERE mode = ? AND qty <> 0 ORDER BY ticker
+        """, [demo_dispatch.MODE]).df()
         demo_state = db.execute(
             "SELECT state, halt_rule FROM bot_state WHERE mode = ?", [demo_dispatch.MODE],
         ).fetchone()
@@ -89,80 +65,48 @@ except AlmacenOcupado:
 
 labels = {"RUNNING": "Habilitado", "DISABLED": "Desactivado", "HALTED": "Parada de emergencia"}
 
-with st.expander("eToro Demo", expanded=True):
-    demo_label = labels[demo_state[0]] if demo_state else "Desactivado"
-    st.caption(f"Estado {demo_label} · Órdenes pendientes {demo_pending} · Ejecuciones confirmadas {demo_fills}")
-    if not demo_decisions.empty:
-        demo_last = demo_decisions["Evaluado (UTC)"].iat[0]
-        st.caption(f"Última evaluación · {demo_last:%Y-%m-%d %H:%M:%S} UTC")
-    if demo_performance and demo_performance[3] is not None:
-        observed_at, demo_cash, demo_equity, demo_pnl, demo_drawdown = demo_performance
-        cash_col, equity_col, pnl_col, drawdown_col = st.columns(4)
-        cash_col.metric("Efectivo Demo", f"{demo_cash:,.2f} USD")
-        equity_col.metric("Patrimonio Demo", f"{demo_equity:,.2f} USD")
-        pnl_col.metric("Resultado acumulado", f"{demo_pnl:+,.2f} USD")
-        drawdown_col.metric("Drawdown", f"{demo_drawdown:.2f} %")
-        st.caption(f"Última lectura de eToro · {observed_at:%Y-%m-%d %H:%M:%S} UTC")
-    risk_labels = {"daily_loss_limit": "límite de pérdida diaria", "drawdown_limit": "límite de drawdown"}
-    if demo_state and demo_state[1] in risk_labels:
-        st.warning(f"Aperturas bloqueadas por {risk_labels[demo_state[1]]}.")
-    if st.button("Parada de emergencia Demo", disabled=demo_state is None or demo_state[0] == "HALTED"):
-        try:
-            demo_cycle.set_state("HALTED")
-        except (AlmacenOcupado, TransactionException):
-            st.warning("No se aplicó la parada Demo debido a otra escritura. Vuelve a pulsar el botón.")
-        else:
-            st.rerun()
-    demo_decisions_tab, demo_orders_tab = st.tabs(["Decisiones Demo", "Órdenes Demo"])
-    with demo_decisions_tab:
-        if demo_decisions.empty:
-            st.caption("Aún no hay decisiones registradas en eToro Demo.")
-        else:
-            st.dataframe(demo_decisions, hide_index=True)
-    with demo_orders_tab:
-        if demo_orders.empty:
-            st.caption("Aún no hay órdenes registradas en eToro Demo.")
-        else:
-            st.dataframe(demo_orders, hide_index=True)
-
-st.info("Simulación local")
-status, balance, performance = st.columns(3)
-status.metric("Estado", labels[state])
-balance.metric("Efectivo simulado", f"{cash:,.2f} USD")
-equity = cash + (positions["Unidades"] * positions["Último precio"]).sum()
-performance.metric("Rentabilidad simulada", f"{equity / INITIAL_CASH - 1:+.2%}")
-if last_cycle is None:
-    st.caption("Aún no hay ciclos registrados. El programador ejecuta los ciclos con la simulación habilitada.")
+demo_label = labels.get(demo_state[0], demo_state[0]) if demo_state else "Desactivado"
+st.caption(f"Estado {demo_label} · Órdenes pendientes {demo_pending} · Ejecuciones confirmadas {demo_fills}")
+if not demo_decisions.empty:
+    demo_last = demo_decisions["Evaluado (UTC)"].iat[0]
+    st.caption(f"Última evaluación · {demo_last:%Y-%m-%d %H:%M:%S} UTC")
+if demo_performance:
+    observed_at, demo_cash, demo_equity, demo_pnl, demo_drawdown = demo_performance
+    cash_col, equity_col, pnl_col, drawdown_col = st.columns(4)
+    cash_col.metric("Efectivo Demo", f"{demo_cash:,.2f} USD")
+    equity_col.metric("Patrimonio Demo", f"{demo_equity:,.2f} USD")
+    pnl_col.metric("Resultado acumulado", f"{demo_pnl:+,.2f} USD" if demo_pnl is not None else "—")
+    drawdown_col.metric("Drawdown", f"{demo_drawdown:.2f} %" if demo_drawdown is not None else "—")
+    st.caption(f"Última lectura de eToro · {observed_at:%Y-%m-%d %H:%M:%S} UTC")
 else:
-    st.caption(f"Ciclos registrados · {cycle_count} · Último ciclo {last_cycle:%Y-%m-%d %H:%M:%S} UTC")
-st.caption("Valoración al último precio observado, con comisiones simuladas ya contabilizadas.")
-st.caption("La parada cancela órdenes simuladas pendientes y conserva las posiciones abiertas.")
-
-c1, c2 = st.columns(2)
-action = None
-if state != "RUNNING":
-    if c1.button("Rearmar simulación" if state == "HALTED" else "Activar simulación"):
-        action = "RUNNING"
-elif c1.button("Desactivar simulación"):
-    action = "DISABLED"
-if c2.button("Parada de emergencia", type="primary", disabled=state == "HALTED"):
-    action = "HALTED"
-if action is not None:
+    st.caption("Aún no hay una lectura de cartera registrada.")
+if demo_pending:
+    st.info("Hay órdenes pendientes de confirmación. Consulta su estado en Órdenes Demo.")
+risk_labels = {"daily_loss_limit": "límite de pérdida diaria", "drawdown_limit": "límite de drawdown"}
+if demo_state and demo_state[1] in risk_labels:
+    st.warning(f"Aperturas bloqueadas por {risk_labels[demo_state[1]]}.")
+if st.button("Parada de emergencia Demo", disabled=demo_state is None or demo_state[0] == "HALTED"):
     try:
-        set_state(action)
+        demo_cycle.set_state("HALTED")
     except (AlmacenOcupado, TransactionException):
-        st.warning("No se aplicó el cambio debido a otra escritura. Vuelve a pulsar el botón.")
+        st.warning("No se aplicó la parada Demo debido a otra escritura. Vuelve a pulsar el botón.")
     else:
         st.rerun()
-
-st.caption(
-    f"Impulso BTC/ETH en largo · Una posición de hasta {NOTIONAL:g} USD · "
-    f"Stop {STOP_LOSS:.0%} · Objetivo {TAKE_PROFIT:.0%} · Comisión simulada {FEE_RATE:.1%} por lado"
+positions_tab, demo_orders_tab, demo_decisions_tab = st.tabs(
+    ["Posiciones abiertas", "Órdenes Demo", "Decisiones Demo"]
 )
-open_tab, orders_tab, decisions_tab = st.tabs(["Posiciones abiertas", "Órdenes", "Decisiones"])
-with open_tab:
-    st.dataframe(positions, hide_index=True)
-with orders_tab:
-    st.dataframe(orders, hide_index=True)
-with decisions_tab:
-    st.dataframe(decisions, hide_index=True)
+with positions_tab:
+    if demo_positions.empty:
+        st.caption("No hay posiciones abiertas de Toshi registradas en eToro Demo.")
+    else:
+        st.dataframe(demo_positions, hide_index=True)
+with demo_decisions_tab:
+    if demo_decisions.empty:
+        st.caption("Aún no hay decisiones registradas en eToro Demo.")
+    else:
+        st.dataframe(demo_decisions, hide_index=True)
+with demo_orders_tab:
+    if demo_orders.empty:
+        st.caption("Aún no hay órdenes registradas en eToro Demo.")
+    else:
+        st.dataframe(demo_orders, hide_index=True)

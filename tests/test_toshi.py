@@ -101,22 +101,11 @@ def test_pending_order_expires_without_a_fresh_following_bar(warehouse):
         assert conn.execute("SELECT count(*) FROM fills").fetchone() == (0,)
 
 
-def test_dashboard_emergency_stop_cancels_queue_and_survives_restart(warehouse):
-    page = AppTest.from_file(str(project_root() / "src/stocks_tracker/app/pages/16_toshi.py")).run()
-    assert not page.exception
-    assert any("Aún no hay ciclos registrados" in caption.value for caption in page.caption)
-    next(button for button in page.button if button.label == "Activar simulación").click().run()
-    assert not page.exception
-    assert next(metric for metric in page.metric if metric.label == "Estado").value == "Habilitado"
+def test_simulation_emergency_stop_cancels_queue_and_survives_restart(warehouse):
+    engine.set_state("RUNNING")
     cycle(0, 100)
     cycle(5, 110)
-    page.run()
-    assert not page.exception
-    assert any("Ciclos registrados · 2" in caption.value for caption in page.caption)
-    assert page.dataframe[2].value["Decisión"].tolist().count("HOLD") == 3
-    next(button for button in page.button if button.label == "Parada de emergencia").click().run()
-    assert not page.exception
-    assert next(metric for metric in page.metric if metric.label == "Estado").value == "Parada de emergencia"
+    engine.set_state("HALTED")
     assert cycle(10, 120) == "HALTED"
     with db.connect(read_only=True) as conn:
         assert conn.execute("SELECT status FROM orders").fetchall() == [("cancelled",)]
@@ -559,6 +548,14 @@ def test_demo_recovers_opening_by_order_id_and_external_close_once(warehouse, tm
 
 def test_dashboard_shows_demo_decisions_and_distinguishes_confirmed_orders(warehouse):
     with db.connect() as conn:
+        conn.execute("""
+            INSERT INTO portfolio_snapshots (snapshot_at, mode, cash, equity)
+            VALUES (?, ?, 900, 1000)
+        """, [NOW, demo_dispatch.MODE])
+        conn.executemany("""
+            INSERT INTO bot_positions (ticker, mode, qty, avg_entry_price)
+            VALUES (?, ?, 1, 100)
+        """, [(BTC, demo_dispatch.MODE), ("ETH-USD", engine.MODE)])
         conn.executemany("""
             INSERT INTO decision_log (decision_id, run_id, logged_at, mode, ticker, decision, reason_code)
             VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -578,6 +575,11 @@ def test_dashboard_shows_demo_decisions_and_distinguishes_confirmed_orders(wareh
 
     page = AppTest.from_file(str(project_root() / "src/stocks_tracker/app/pages/16_toshi.py")).run()
     assert not page.exception
+    assert not any("simulaci" in item.label.lower() for item in page.button)
+    assert [tab.label for tab in page.tabs] == ["Posiciones abiertas", "Órdenes Demo", "Decisiones Demo"]
+    assert page.tabs[0].dataframe[0].value["Activo"].tolist() == [BTC]
+    assert any("Última lectura de eToro · 2026-12-04 12:00:00 UTC" in caption.value
+               for caption in page.caption)
     assert any("Última evaluación · 2026-12-04 12:00:00 UTC" in caption.value for caption in page.caption)
     decisions = next(tab for tab in page.tabs if tab.label == "Decisiones Demo").dataframe[0].value
     assert decisions[["Activo", "Decisión", "Motivo"]].to_dict("records") == [
