@@ -27,10 +27,10 @@ def read_demo_positions():
         {
             "Activo": names.get(position.instrumentID, f"Instrumento {position.instrumentID}"),
             "ID posición": str(position.positionID),
-            "Lado": {True: "Largo", False: "Corto"}.get(position.isBuy, "—"),
+            "Lado": {True: "Largo", False: "Corto"}.get(getattr(position, "isBuy", None), "—"),
             "Unidades": position.units,
-            "Importe (USD)": position.amount,
-            "P/G sin realizar (USD)": position.unrealizedPnL.pnL if position.unrealizedPnL else None,
+            "Importe (USD)": getattr(position, "amount", None),
+            "P/G sin realizar (USD)": getattr(getattr(position, "unrealizedPnL", None), "pnL", None),
         }
         for position in portfolio.positions
     ]
