@@ -806,6 +806,27 @@ def get_price_history(ticker: str, days: int = 500) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=TTL, show_spinner=False)
+def get_price_histories(tickers: tuple[str, ...], days: int) -> dict[str, pd.DataFrame]:
+    if not tickers:
+        return {}
+    history = _fetch(
+        """
+        SELECT ticker, date, open, high, low, close, adj_close, volume
+        FROM prices_daily
+        WHERE ticker IN (SELECT unnest(?))
+        QUALIFY row_number() OVER (PARTITION BY ticker ORDER BY date DESC) <= ?
+        ORDER BY ticker, date
+        """,
+        [list(tickers), days],
+    )
+    empty = history.drop(columns="ticker").iloc[:0]
+    histories = dict.fromkeys(tickers, empty)
+    for ticker, rows in history.groupby("ticker", sort=False):
+        histories[ticker] = rows.drop(columns="ticker").reset_index(drop=True)
+    return histories
+
+
+@st.cache_data(ttl=TTL, show_spinner=False)
 def get_indicator_history(ticker: str, days: int = 500) -> pd.DataFrame:
     return _fetch(
         """
