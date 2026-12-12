@@ -77,3 +77,12 @@ en cola, la activación del capital, una reducción con una posición abierta y 
 conservación de la pérdida en el panel. El Gateway simulado falla la prueba si
 recibe un envío obsoleto. Queda por ensayar con una copia de la revisión
 operativa del VPS y verificar la activación en un ciclo natural de Demo.
+
+### Comparación de impulso en BTC y ETH
+
+El diario registra el cierre previo de la señal activa y una observación
+de impulso a 30 minutos con el mismo umbral de 0,5 %. Si falta el cierre
+exacto de referencia, se admite el más reciente observado hasta cinco
+minutos antes. La prueba de subida gradual confirma que el ensayo anota
+BUY mientras la estrategia operativa puede seguir en HOLD. La observación
+no genera órdenes ni mide un resultado neto después de costes.

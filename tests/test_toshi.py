@@ -1202,3 +1202,48 @@ def test_demo_assigned_capital_preserves_losses_and_blocks_stale_queue(warehouse
     assert not page.exception
     assert next(item for item in page.metric if item.label == "Capital asignado").value == "100.00 USD"
     assert next(item for item in page.metric if item.label == "Resultado del ensayo").value == "-50.00 USD"
+
+
+def test_demo_observes_gradual_momentum_without_sending_an_order(warehouse, tmp_path):
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202},
+        capital_basis="demo_equity", min_order_usd=10, cost_reserve_usd=1,
+        max_position_pct=10, max_risk_per_trade_pct=1, max_daily_loss_pct=3,
+        max_drawdown_pct=15, stop_file=tmp_path / "STOP",
+    )
+    demo_cycle.set_state("RUNNING", policy=policy)
+    runner = demo_cycle.DemoCycle(policy, None, None, binding="fixture")
+    portfolio = demo_market.Portfolio(credit=100_000, positions=[], orders=[],
+                                      ordersForOpen=[], ordersForClose=[])
+    for minute in range(0, 31, 5):
+        bar_time = NOW + timedelta(minutes=minute)
+        price = 100 + minute * 0.025
+        prices = pd.DataFrame([{
+            "ticker": BTC, "source": "yfinance", "price": price,
+            "bar_closed_at": bar_time.replace(tzinfo=UTC),
+        }])
+        rates = {
+            instrument: demo_market.Quote(instrumentId=instrument, quoteType="realtime",
+                                         date=bar_time.replace(tzinfo=UTC), bid=value, ask=value)
+            for instrument, value in ((101, price), (202, 100))
+        }
+        assert runner._evaluate(prices, portfolio, rates, bar_time + timedelta(seconds=1)) == "hold"
+    with db.connect(read_only=True) as conn:
+        rows = conn.execute("""
+            SELECT decision, reason_code, context FROM decision_log
+            WHERE mode = ? AND ticker = ? ORDER BY logged_at
+        """, [demo_dispatch.MODE, BTC]).fetchall()
+        assert conn.execute("SELECT COUNT(*) FROM orders").fetchone() == (0,)
+    first = json.loads(rows[0][2])["momentum_30m"]
+    assert first["reason"] == "no_30m_reference"
+    decision, reason, raw = rows[-1]
+    assert (decision, reason) == ("HOLD", "no_signal")
+    result = json.loads(raw)
+    assert result["previous_bar"]["price"] == 100.625
+    assert result["momentum_30m"]["signal"] == "BUY"
+    assert result["momentum_30m"]["reference_closed_at"] == NOW.isoformat()
+    assert result["momentum_30m"]["return_pct"] == pytest.approx(0.75)
+    page = AppTest.from_file(str(project_root() / "src/stocks_tracker/app/pages/16_toshi.py")).run()
+    assert not page.exception
+    decisions = next(tab for tab in page.tabs if tab.label == "Decisiones Demo")
+    assert decisions.dataframe[0].value.iloc[0]["Ensayo 30 min"] == "BUY"

@@ -47,6 +47,7 @@ from .demo_dispatch import (
 from .demo_equities import MARKET, WATCH_COUNT, ranked_equities
 from .demo_market import EtoroDemoMarket, Portfolio, Quote
 from .engine import MAX_BAR_AGE, STOP_LOSS, TAKE_PROFIT, TICKERS, decide, fresh_bars
+from .momentum_observation import evidence as momentum_evidence
 from .storage import transaction
 
 MAX_SPREAD = 0.02
@@ -527,6 +528,7 @@ class DemoCycle:
             )
             candidates = {}
             decisions = {}
+            previous_bars = {}
             run_id = ulid()
             for ticker in watched:
                 bar = bars.get(ticker)
@@ -541,6 +543,7 @@ class DemoCycle:
                 prior = conn.execute(
                     "SELECT closed_at, price FROM toshi_demo_last_bar WHERE ticker = ?", [ticker],
                 ).fetchone()
+                previous_bars[ticker] = prior
                 position = owned_by_ticker.get(ticker)
                 short = position.short if position else False
                 allow_short = any(option.action == "SELL" for option in self.policy.trade_options.get(ticker, ()))
@@ -615,6 +618,12 @@ class DemoCycle:
                                     exposure_usd=order.usd * (order.leverage or 1), settlement=order.settlement)
                 if bar:
                     evidence.update(bar_closed_at=bar[0].isoformat(), price=bar[1])
+                if ticker in TICKERS:
+                    previous_bar, momentum_30m = momentum_evidence(
+                        conn, MODE, ticker, bar, previous_bars.get(ticker),
+                        now=now, has_position=ticker in owned_by_ticker,
+                    )
+                    evidence.update(previous_bar=previous_bar, momentum_30m=momentum_30m)
                 conn.execute("""
                     INSERT INTO decision_log
                         (decision_id, run_id, logged_at, mode, strategy_id, ticker, decision,

@@ -40,7 +40,12 @@ page_header("Toshi · eToro Demo", section="Análisis y decisiones")
 
 recent_decisions_sql = """
     SELECT logged_at AS "Evaluado (UTC)", ticker AS Activo, decision AS "Decisión",
-           reason_code AS Motivo
+           reason_code AS Motivo,
+           round(try_cast(try_cast(context AS JSON)->'previous_bar'->>'return_pct' AS DOUBLE), 4)
+               AS "Impulso original (%)",
+           round(try_cast(try_cast(context AS JSON)->'momentum_30m'->>'return_pct' AS DOUBLE), 4)
+               AS "Impulso 30 min (%)",
+           try_cast(context AS JSON)->'momentum_30m'->>'signal' AS "Ensayo 30 min"
     FROM decision_log WHERE mode = ? ORDER BY logged_at DESC, ticker LIMIT 50
 """
 
