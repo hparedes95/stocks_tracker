@@ -86,3 +86,23 @@ exacto de referencia, se admite el más reciente observado hasta cinco
 minutos antes. La prueba de subida gradual confirma que el ensayo anota
 BUY mientras la estrategia operativa puede seguir en HOLD. La observación
 no genera órdenes ni mide un resultado neto después de costes.
+
+### Comparación semanal de carteras simuladas
+
+Desde una copia verificada de DuckDB se puede reconstruir el ensayo completo:
+
+```bash
+python -m stocks_tracker.toshi.compare_momentum --db /ruta/copia.duckdb \
+  --since 2026-12-12T18:00:00Z --until 2026-12-18T18:00:00Z \
+  --commission-bps 100 --slippage-bps 5 > comparacion-momentum.json
+```
+
+Las dos carteras parten de 5.000 USD y usan los límites de la revisión 1.
+Conserva el mismo inicio para los informes acumulados. Los costes del
+ejemplo son supuestos por lado y se guardan en el informe. El bid y el ask
+registrados ya incorporan la horquilla. El resultado representa ejecuciones
+hipotéticas con las cotizaciones observadas por el motor. Los huecos en el
+diario y los movimientos entre ciclos pueden ocultar ejecuciones o caídas.
+La comparación exige ambas referencias al abrir una posición. El informe
+incluye las ejecuciones, las curvas de patrimonio y la cobertura disponible.
+El comando abre DuckDB en solo lectura y no usa credenciales ni el Gateway.

@@ -1247,3 +1247,34 @@ def test_demo_observes_gradual_momentum_without_sending_an_order(warehouse, tmp_
     assert not page.exception
     decisions = next(tab for tab in page.tabs if tab.label == "Decisiones Demo")
     assert decisions.dataframe[0].value.iloc[0]["Ensayo 30 min"] == "BUY"
+
+
+def test_momentum_comparison_tracks_independent_positions_and_costs(warehouse):
+    from stocks_tracker.toshi.compare_momentum import Trial, compare
+
+    with db.connect() as conn:
+        for index, (price, original, shadow) in enumerate((
+            (100, 0.1, 0.8), (101, 0.9, 0.1), (107, 0.1, 0.1),
+        )):
+            stamp = NOW + timedelta(minutes=5 * index)
+            context = {"bar_closed_at": stamp.isoformat(), "price": price, "bid": price, "ask": price,
+                       "previous_bar": {"return_pct": original}, "momentum_30m": {"return_pct": shadow}}
+            conn.execute("""
+                INSERT INTO decision_log (decision_id, run_id, logged_at, mode, ticker, decision, context)
+                VALUES (?, ?, ?, ?, ?, 'HOLD', ?)
+            """, [str(index), str(index), stamp, demo_dispatch.MODE, BTC, json.dumps(context)])
+    with db.connect(read_only=True) as conn:
+        costs = Trial(commission_bps=100, slippage_bps=5)
+        result = compare(conn, NOW, NOW + timedelta(minutes=15), costs)
+        assert result == compare(conn, NOW, NOW + timedelta(minutes=15), costs)
+        assert conn.execute("SELECT COUNT(*) FROM orders").fetchone() == (0,)
+    assert result["cycles"] == result["observations_with_both_references"] == 3
+    current = result["strategies"]["current"]
+    shadow = result["strategies"]["momentum_30m"]
+    assert current["closed_trades"] == shadow["closed_trades"] == 1
+    assert shadow["trades"][0]["opened_at"] == NOW
+    assert current["trades"][0]["opened_at"] == NOW + timedelta(minutes=5)
+    assert shadow["trades"][0]["nominal_usd"] == 47.60
+    assert shadow["trades"][0]["estimated_commission_usd"] > 0
+    assert 0 < current["realized_net_usd"] < shadow["realized_net_usd"]
+    assert shadow["max_observed_drawdown_pct"] > 0
