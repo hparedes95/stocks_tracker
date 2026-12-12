@@ -68,8 +68,8 @@ def limits_for_cycle(conn, policy, portfolio, now):
     project_equity = capital + broker_equity - anchor
     equity = min(capital, project_equity)
     peak_equity = capital + max(anchor, broker_equity, peak or anchor) - anchor
-    committed = sum(position.amount * (position.leverage or 1)
-                    + policy.order_cost_reserve(position.amount * (position.leverage or 1))
+    committed = sum(position.amount * (getattr(position, "leverage", None) or 1)
+                    + policy.order_cost_reserve(position.amount * (getattr(position, "leverage", None) or 1))
                     for position in portfolio.positions)
     available = max(0.0, min(equity - committed, portfolio.credit))
     baseline, = conn.execute("SELECT day_start_equity FROM bot_state WHERE mode = ?", [MODE]).fetchone()
