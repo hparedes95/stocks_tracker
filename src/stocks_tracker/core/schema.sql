@@ -995,3 +995,23 @@ CREATE TABLE IF NOT EXISTS toshi_demo_last_bar (
   closed_at TIMESTAMP NOT NULL,
   price     DOUBLE NOT NULL CHECK (isfinite(price) AND price > 0)
 );
+
+CREATE TABLE IF NOT EXISTS toshi_demo_risk_history (
+  binding VARCHAR NOT NULL,
+  revision BIGINT NOT NULL,
+  changed_at TIMESTAMP NOT NULL,
+  limits VARCHAR NOT NULL,
+  PRIMARY KEY (binding, revision)
+);
+
+CREATE TABLE IF NOT EXISTS toshi_demo_risk_runtime (
+  binding VARCHAR PRIMARY KEY,
+  ceiling VARCHAR NOT NULL,
+  applied_revision BIGINT NOT NULL,
+  anchor_equity DOUBLE,
+  anchor_at TIMESTAMP,
+  allocated_equity DOUBLE,
+  committed_usd DOUBLE,
+  available_usd DOUBLE,
+  observed_at TIMESTAMP
+);

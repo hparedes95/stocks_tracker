@@ -23,6 +23,7 @@ from stocks_tracker.toshi import (
     demo_equities,
     demo_lookup,
     demo_market,
+    demo_risk,
     engine,
     run_demo,
 )
@@ -591,7 +592,7 @@ def test_dashboard_shows_demo_decisions_and_distinguishes_confirmed_orders(wareh
     page = AppTest.from_file(str(project_root() / "src/stocks_tracker/app/pages/16_toshi.py")).run()
     assert not page.exception
     assert not any("simulaci" in item.label.lower() for item in page.button)
-    assert [tab.label for tab in page.tabs] == ["Posiciones abiertas", "Órdenes Demo", "Decisiones Demo"]
+    assert [tab.label for tab in page.tabs] == ["Posiciones abiertas", "Órdenes Demo", "Decisiones Demo", "Riesgo Demo"]
     assert page.tabs[0].dataframe[0].value["Activo"].tolist() == [BTC]
     assert any("Última lectura de eToro · 2026-12-04 12:00:00 UTC" in caption.value
                for caption in page.caption)
@@ -1147,3 +1148,57 @@ def test_confirmed_gateway_risk_block_is_not_an_uncertain_dispatch(warehouse, mo
         assert conn.execute("SELECT status, reject_reason FROM orders").fetchall() == [
             ("cancelled", "account_risk"),
         ]
+
+
+def test_demo_assigned_capital_preserves_losses_and_blocks_stale_queue(warehouse, tmp_path, monkeypatch):
+    monkeypatch.setattr(demo_dispatch, "utcnow", lambda: NOW)
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202},
+        capital_basis="demo_equity", min_order_usd=10, cost_reserve_usd=1,
+        max_position_pct=10, max_risk_per_trade_pct=1, max_daily_loss_pct=3,
+        max_drawdown_pct=15, stop_file=tmp_path / "STOP",
+    )
+    demo_cycle.set_state("RUNNING", policy=policy)
+    runner = demo_cycle.DemoCycle(policy, None, None, binding="fixture")
+    portfolio = demo_market.Portfolio(credit=100_000, positions=[], orders=[],
+                                      ordersForOpen=[], ordersForClose=[])
+    assert runner._evaluate(pd.DataFrame(), portfolio, {}, NOW) == "hold"
+    limits = demo_risk.Limits(capital_usd=5_000, max_position_pct=10, max_risk_per_trade_pct=1,
+                              max_daily_loss_pct=3, max_drawdown_pct=15)
+    order = demo_dispatch.Buy(instrument_id=101, usd=49, stop_loss=95, take_profit=105)
+    expires = NOW + timedelta(minutes=5)
+    early = demo_dispatch.enqueue("queued-before-change", order, expires_at=expires)
+    assert demo_risk.save(limits, 0, policy.journal_binding) == 1
+    with pytest.raises(ValueError, match="más reciente"):
+        demo_risk.save(limits, 0, policy.journal_binding)
+    with pytest.raises(ValueError, match="máximos"):
+        demo_risk.save(limits.model_copy(update={"max_position_pct": 11}), 1, policy.journal_binding)
+    late = demo_dispatch.enqueue("queued-after-change-by-old-cycle", order, expires_at=expires, risk_revision=0)
+    gateway = SimpleNamespace(submit=lambda *_args, **_kwargs: pytest.fail("No enviar una entrada obsoleta"))
+    assert demo_dispatch.dispatch(early, gateway) == "not_queued"
+    assert demo_dispatch.dispatch(late, gateway) == "risk_policy_changed"
+
+    with demo_cycle.transaction() as conn:
+        assert demo_risk.read(conn)[2] == 0
+        runner._loss_room(conn, portfolio, NOW + timedelta(minutes=1))
+        revision, room, _ = demo_risk.limits_for_cycle(conn, policy, portfolio, NOW + timedelta(minutes=1))
+        assert (revision, room) == (1, 50)
+        assert demo_risk.read(conn)[4:7] == (5_000, 0, 5_000)
+
+    holding = demo_market.Portfolio(
+        credit=99_850, orders=[], ordersForOpen=[], ordersForClose=[],
+        positions=[{"positionID": 3, "instrumentID": 101, "units": 1, "amount": 100,
+                    "unrealizedPnL": {"pnL": 0}}],
+    )
+    assert demo_risk.save(limits.model_copy(update={"capital_usd": 100}), 1, policy.journal_binding) == 2
+    with demo_cycle.transaction() as conn:
+        stamp = NOW + timedelta(minutes=2)
+        runner._loss_room(conn, holding, stamp)
+        revision, room, _ = demo_risk.limits_for_cycle(conn, policy, holding, stamp)
+        assert (revision, room) == (2, 0)
+        assert demo_risk.read(conn)[4:7] == (50, 101, 0)
+
+    page = AppTest.from_file(str(project_root() / "src/stocks_tracker/app/pages/16_toshi.py")).run()
+    assert not page.exception
+    assert next(item for item in page.metric if item.label == "Capital asignado").value == "100.00 USD"
+    assert next(item for item in page.metric if item.label == "Resultado del ensayo").value == "-50.00 USD"

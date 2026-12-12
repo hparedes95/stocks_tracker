@@ -31,3 +31,25 @@ El panel muestra el cambio de patrimonio comunicado por el bróker desde la prim
 El nominal de una compra puede calcularse con la menor capacidad disponible entre el efectivo, el riesgo por operación, el límite por posición, la pérdida diaria restante, el drawdown restante y los presupuestos opcionales. El cálculo descuenta una reserva fija y proporcional y redondea hacia abajo. En modo de saldo Demo el Gateway consulta la cartera justo antes del envío y aplica el porcentaje autorizado sobre el patrimonio que acaba de verificar. En el modo de capital fijo el Gateway admite un tope en USD. El diario queda ligado a la base elegida para que cambiarla no reinicie los controles sobre un historial de otra política.
 
 La apertura usa la referencia de la orden v3 para recuperar resultados. Un cierre v1 necesita el ID numérico del acuse para el lookup documentado. Sin ese ID no se puede atribuir el cierre mediante el endpoint de consulta de cierres y se mantiene el estado pendiente. [Aperturas Demo](https://api-portal.etoro.com/api-reference/trading--demo/submit-an-order-for-asynchronous-processing.md) · [Cierres Demo](https://api-portal.etoro.com/api-reference/trading--demo/close-demo-position-by-units.md)
+
+### Capital asignado y riesgo editable en Demo
+
+La política privada del operador conserva la identidad, los productos, los
+máximos de riesgo y la validación del Gateway. En el modo `demo_equity`, el
+panel puede guardar un capital asignado y porcentajes iguales o inferiores a
+esos máximos. DuckDB guarda las revisiones por identidad del diario. El motor
+confirma la revisión durante una evaluación con la cartera conciliada.
+
+La primera evaluación con capital asignado fija la referencia de patrimonio
+del bróker. Los cambios posteriores conservan las ganancias y pérdidas desde
+esa referencia. El capital reutilizable se limita al menor entre la asignación
+y el patrimonio del ensayo. El motor resta la exposición de posiciones
+abiertas y sus reservas, y limita la entrada por efectivo y por ambos juegos
+de límites de riesgo. Una orden en conciliación bloquea nuevos envíos. El
+panel suma la reserva de entradas pendientes a la última exposición observada
+y muestra la hora de cálculo.
+
+El cambio de política cancela las entradas en cola para que vuelvan a
+evaluarse. El despacho comprueba la revisión dentro de la transacción que
+reclama la orden. El panel espera a que se aclare un envío `claimed` antes de
+aceptar otra revisión. Los cierres y sus protecciones conservan su flujo.

@@ -30,6 +30,7 @@ from ..core.timeutils import utcnow
 from ..core.trading_calendar import session_status
 from ..providers.base import ProviderError
 from ..providers.yfinance_provider import YFinanceProvider
+from . import demo_risk
 from .demo_dispatch import (
     MODE,
     Buy,
@@ -392,11 +393,12 @@ class DemoCycle:
         candidate = self._evaluate(quotes, portfolio, market, now, watched=watched, ranks=ranks)
         if isinstance(candidate, str):
             return candidate
-        ticker, stamp, order = candidate
+        ticker, stamp, order, risk_revision = candidate
         reference = enqueue(f"{STRATEGY}:{ticker}:{stamp.isoformat()}:{order.action}", order,
                             expires_at=min(now + ORDER_LIFETIME, stamp + MAX_BAR_AGE), ticker=ticker,
                             cost_reserve_usd=self.policy.order_cost_reserve(order.usd * (order.leverage or 1))
-                            if isinstance(order, OpenOrder) else None)
+                            if isinstance(order, OpenOrder) else None,
+                            risk_revision=risk_revision if isinstance(order, OpenOrder) and risk_revision else None)
         return dispatch(reference, self.gateway, stop_file=self.policy.stop_file)
 
     def _reconcile_broker_closes(self, owned, portfolio, now):
@@ -518,8 +520,10 @@ class DemoCycle:
                     return "position_mismatch"
 
             loss_limit, daily_room, drawdown_room = self._loss_room(conn, portfolio, now)
-            buy_amount, buy_problem = (None, loss_limit) if loss_limit is not None else self._size_buy(
-                portfolio, daily_room, drawdown_room, self._budget_room(conn, now),
+            risk_revision, assigned_room, assigned_reason = demo_risk.limits_for_cycle(conn, self.policy, portfolio, now)
+            entry_block = loss_limit or (assigned_reason if assigned_room < self.policy.reserve else None)
+            buy_amount, buy_problem = (None, entry_block) if entry_block is not None else self._size_buy(
+                portfolio, daily_room, drawdown_room, min(self._budget_room(conn, now), assigned_room),
             )
             candidates = {}
             decisions = {}
@@ -600,6 +604,8 @@ class DemoCycle:
                 if ticker in candidates and ticker != selected:
                     action, reason = "HOLD", "other_signal_prioritized"
                 evidence = {"bid": rate.bid, "ask": rate.ask} if rate else {}
+                if risk_revision:
+                    evidence["risk_revision"] = risk_revision
                 if ticker in ranks:
                     score, ranked_on = ranks[ticker]
                     evidence.update(ranking_score=score, ranking_date=ranked_on.isoformat())
@@ -619,7 +625,7 @@ class DemoCycle:
         if selected is None:
             return "hold"
         stamp, order, _ = candidates[selected]
-        return selected, stamp, order
+        return selected, stamp, order, risk_revision
 
     def _loss_room(self, conn, portfolio: Portfolio, now) -> tuple[str | None, float, float]:
         broker_equity = portfolio.equity

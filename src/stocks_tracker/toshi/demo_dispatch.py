@@ -199,7 +199,7 @@ class OpenClawDemo:
 
 def enqueue(
     intent_id: str, order: Buy | Sell | Close, *, expires_at: datetime, ticker: str | None = None,
-    cost_reserve_usd: float | None = None,
+    cost_reserve_usd: float | None = None, risk_revision: int | None = None,
 ) -> UUID:
     """Persiste la intención aprobada. Su identidad no cambia al volver a procesarla."""
     if not intent_id.strip() or expires_at.tzinfo is not None or expires_at <= utcnow():
@@ -208,6 +208,8 @@ def enqueue(
     payload = {"order": order.model_dump(exclude_none=True), "expires_at": expires_at.isoformat()}
     if cost_reserve_usd is not None:
         payload["cost_reserve_usd"] = cost_reserve_usd
+    if risk_revision is not None:
+        payload["risk_revision"] = risk_revision
     buys = isinstance(order, Buy) or (isinstance(order, Close) and order.position_side == "short")
     side = "buy" if buys else "sell"
     with db.connect() as conn:
@@ -254,6 +256,18 @@ def dispatch(reference: UUID, gateway: OpenClawDemo, *, stop_file=None) -> str:
         """, [now, MODE]).fetchone()
         if enabled is None:
             return "blocked"
+        if isinstance(order, OpenOrder):
+            revision, = conn.execute("""
+                SELECT coalesce(max(r.revision), 0)
+                FROM toshi_demo_risk_history r JOIN bot_state b ON b.rearm_note = r.binding
+                WHERE b.mode = ?
+            """, [MODE]).fetchone()
+            if payload.get("risk_revision", 0) != revision:
+                conn.execute("""
+                    UPDATE orders SET status = 'cancelled', updated_at = ?, reject_reason = 'risk_policy_changed'
+                    WHERE mode = ? AND client_order_id = ? AND status = 'queued'
+                """, [now, MODE, str(reference)])
+                return "risk_policy_changed"
         claimed = conn.execute("""
             UPDATE orders SET status = 'claimed', submitted_at = ?, updated_at = ?
             WHERE mode = ? AND client_order_id = ? AND status = 'queued'

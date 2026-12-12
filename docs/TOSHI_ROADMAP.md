@@ -17,3 +17,11 @@ Completar la política aprobada y ejecutar la comprobación de solo lectura cont
 El motor Demo admite aperturas largas y cortas y compara multiplicadores cuando la política autoriza los productos. Quedan por verificar en la cuenta Demo la elegibilidad y los costes de cada combinación y observar sus primeras ejecuciones naturales.
 
 Quedan para incrementos posteriores ampliar el backtesting intradía con costes para estos productos, integrar los indicadores existentes con estrategias adicionales, ampliar la configuración de riesgo y las operaciones cerradas agrupadas e incorporar noticias con consumo de tokens visible.
+
+### Capital asignado y riesgo
+
+Implementados el formulario de Riesgo Demo, el historial y confirmación de
+revisiones, el capital comprometido reutilizable y la validación de la revisión
+al despachar. Pendientes el ensayo sobre la revisión operativa y la medición
+de resultados en Demo con cada asignación. El presupuesto bruto acumulado
+configurable desde el panel queda para una fase posterior.

@@ -132,3 +132,18 @@ del entorno privado del servicio web. Usa las credenciales de lectura de la
 misma cuenta Demo y conserva el resultado y su hora en la sesión del navegador.
 El botón no requiere el secreto de OpenClaw ni permisos de envío. La tabla
 **Diario local de Toshi** sigue mostrando lo registrado por el motor.
+
+### Riesgo Demo en Stocks Tracker
+
+Ensaya el parche junto con los cambios locales de conciliación antes de
+desplegarlo. Con una copia DuckDB restaurable y los escritores detenidos,
+aplica la migración con `make migrate`. Instala juntos el motor y la página
+actualizados. La política del Gateway, los instrumentos habilitados y las
+credenciales se conservan. Tras reanudar el temporizador, comprueba que un ciclo
+con cartera conciliada publica los máximos en **Toshi → Riesgo Demo**.
+
+El formulario requiere `capital_basis=demo_equity` en la política activa.
+Mientras no se guarde un capital, se mantiene el cálculo previo. La primera
+activación fija la referencia en el siguiente ciclo con cartera conciliada.
+Si el historial de la cuenta incluye operaciones ajenas al bot, reconcilia la
+cartera antes de interpretar el resultado como propio del ensayo.

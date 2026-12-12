@@ -68,3 +68,12 @@ El operador informó que `--check-gateway` terminó con código 0 en el VPS con 
 - Simular caída después de grabar el despacho y pérdida del acuse. Verificar que la conciliación recupera la ejecución o bloquea sin retransmitir.
 - Accionar la parada con órdenes en cola y con confirmaciones pendientes. Verificar que se impiden envíos y sigue disponible la conciliación.
 - Medir recursos durante un periodo continuo que incluya el ETL, el dashboard y reinicios. Recoger latencia, memoria máxima, CPU, crecimiento de la base y volumen de logs.
+
+### Capital asignado
+
+La prueba `test_demo_assigned_capital_preserves_losses_and_blocks_stale_queue`
+cubre la publicación de los máximos, una revisión pendiente, entradas antiguas
+en cola, la activación del capital, una reducción con una posición abierta y la
+conservación de la pérdida en el panel. El Gateway simulado falla la prueba si
+recibe un envío obsoleto. Queda por ensayar con una copia de la revisión
+operativa del VPS y verificar la activación en un ciclo natural de Demo.
