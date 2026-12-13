@@ -147,3 +147,13 @@ Mientras no se guarde un capital, se mantiene el cálculo previo. La primera
 activación fija la referencia en el siguiente ciclo con cartera conciliada.
 Si el historial de la cuenta incluye operaciones ajenas al bot, reconcilia la
 cartera antes de interpretar el resultado como propio del ensayo.
+
+### Paquete del complemento 0.2.3
+
+El manifiesto npm declara `./dist/index.js` como entrada de OpenClaw. Para
+comprobar exactamente ese archivo, ejecuta
+`node --test integrations/openclaw-toshi/index.test.mjs`. El comando
+`npm pack ./integrations/openclaw-toshi` empaqueta la entrada y el manifiesto.
+Las órdenes CLOSE de Toshi cierran la posición completa y envían
+`UnitsToDeduct: null`. El diario conserva las unidades esperadas para la
+conciliación.

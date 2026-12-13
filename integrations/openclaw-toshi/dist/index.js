@@ -88,7 +88,7 @@ function brokerRequest(order, env, maxUsd) {
     return {
       path: "/api/v1/trading/execution/demo/market-close-orders/positions/" + order.position_id,
       status: 200,
-      body: { InstrumentID: order.instrument_id, UnitsToDeduct: order.units },
+      body: { InstrumentID: order.instrument_id, UnitsToDeduct: null },
       verify: ({ orderForClose: ack }) => (
         ack?.positionID === order.position_id && ack.instrumentID === order.instrument_id
           ? ack.orderID : null

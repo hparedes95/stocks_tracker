@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { Readable } from "node:stream";
 import test from "node:test";
 
-import plugin, { demoHandler } from "./index.mjs";
+import plugin, { demoHandler } from "./dist/index.js";
 
 const environment = {
   TOSHI_DEMO_GATEWAY_ENABLED: "1",
@@ -199,13 +199,13 @@ test("shorts and leveraged longs require eligible Demo products and a cost previ
   assert.equal(orders.length, 2);
 });
 
-test("close sends explicit units and rejects a different position in the acknowledgement", async () => {
+test("close requests full liquidation and rejects a different position in the acknowledgement", async () => {
   const { account, instrument_id, reference_id, expires_at } = purchase();
   const order = { account, action: "CLOSE", instrument_id, reference_id, expires_at,
     units: 0.1, position_id: 123 };
   const transport = (positionID) => async (url, options) => {
     assert.equal(url, "https://public-api.etoro.com/api/v1/trading/execution/demo/market-close-orders/positions/123");
-    assert.deepEqual(JSON.parse(options.body), { InstrumentID: 101, UnitsToDeduct: 0.1 });
+    assert.deepEqual(JSON.parse(options.body), { InstrumentID: 101, UnitsToDeduct: null });
     return { status: 200, json: async () => ({
       orderForClose: { positionID, instrumentID: 101, orderID: 42 },
     }) };
