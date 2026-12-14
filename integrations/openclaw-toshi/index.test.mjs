@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Readable } from "node:stream";
 import test from "node:test";
 
@@ -26,18 +29,25 @@ function purchase() {
   };
 }
 
-async function invoke(transport, order, env = environment, authorization = "Bearer test-secret", method = "POST") {
+async function invoke(transport, order, env = environment, authorization = "Bearer test-secret", method = "POST", url = "/toshi/demo/orders") {
   const request = Object.assign(Readable.from([Buffer.from(JSON.stringify(order))]), {
     method,
+    url,
     headers: { authorization },
   });
   const reply = {};
-  const handled = await demoHandler(env, transport)(request, {
-    writeHead(status) { reply.status = status; },
-    end(payload) { reply.body = JSON.parse(payload); },
-  });
-  assert.equal(handled, true);
-  return reply;
+  const temp = env.TOSHI_DEMO_RECEIPT_DIR ? null : await mkdtemp(join(tmpdir(), "toshi-test-"));
+  const effective = temp ? { ...env, TOSHI_DEMO_RECEIPT_DIR: temp } : env;
+  try {
+    const handled = await demoHandler(effective, transport)(request, {
+      writeHead(status) { reply.status = status; },
+      end(payload) { reply.body = JSON.parse(payload); },
+    });
+    assert.equal(handled, true);
+    return reply;
+  } finally {
+    if (temp) await rm(temp, { recursive: true, force: true });
+  }
 }
 
 test("registers only an exact plugin route", () => {
@@ -235,4 +245,25 @@ test("upstream connection failure remains uncertain and is never retried", async
   };
   assert.equal((await invoke(transport, purchase())).status, 502);
   assert.equal(calls, 1);
+});
+
+test("recovers a durable receipt and never posts the same reference again", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "toshi-receipt-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const env = { ...environment, TOSHI_DEMO_RECEIPT_DIR: directory };
+  let posts = 0;
+  const transport = async () => {
+    posts += 1;
+    return { status: 202, json: async () => ({ referenceId: reference, orderId: 42 }) };
+  };
+  const order = purchase();
+  const reply = await invoke(transport, order, env);
+  assert.equal(reply.status, 202);
+  assert.equal((await invoke(transport, order, env)).status, 409);
+  const url = "/toshi/demo/orders?reference_id=" + reference;
+  assert.equal((await invoke(transport, {}, env, "Bearer wrong", "GET", url)).status, 401);
+  const recovered = await invoke(transport, {}, env, "Bearer test-secret", "GET", url);
+  assert.equal(recovered.status, 200);
+  assert.deepEqual(recovered.body.receipt, reply.body);
+  assert.equal(posts, 1);
 });

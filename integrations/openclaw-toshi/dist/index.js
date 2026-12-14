@@ -1,4 +1,7 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { mkdir, open, readFile, rename } from "node:fs/promises";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
 
 const route = "/toshi/demo/orders";
 const etoro = "https://public-api.etoro.com";
@@ -175,6 +178,25 @@ async function accountRiskAllows(http, env, order, riskPct, costUsd, costPct) {
   }
 }
 
+async function syncDirectory(path) {
+  const directory = await open(path, "r");
+  try {
+    await directory.sync();
+  } finally {
+    await directory.close();
+  }
+}
+
+async function writeReceipt(path, data) {
+  const handle = await open(path, "wx", 0o600);
+  try {
+    await handle.writeFile(JSON.stringify(data));
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
 export function demoHandler(env = process.env, http = fetch) {
   return async (req, res) => {
     if (!["GET", "POST"].includes(req.method)) return send(res, 405, { error: "method" });
@@ -185,6 +207,11 @@ export function demoHandler(env = process.env, http = fetch) {
     if (!matchingSecret(req.headers.authorization, env.TOSHI_DEMO_GATEWAY_SECRET)) {
       return send(res, 401, { error: "unauthorized" });
     }
+    const binding = createHmac("sha256", env.TOSHI_DEMO_GATEWAY_SECRET)
+      .update(env.TOSHI_ETORO_APP_KEY + "\0" + env.TOSHI_ETORO_USER_KEY).digest("hex");
+    const directory = env.TOSHI_DEMO_RECEIPT_DIR ?? join(homedir(), ".openclaw", "toshi-demo-receipts");
+    if (!isAbsolute(directory)) return send(res, 503, { error: "receipt_storage_unavailable" });
+    const receiptPath = (ref) => join(directory, binding + "-" + ref.toLowerCase() + ".json");
     const writeEnabled = env.TOSHI_DEMO_GATEWAY_WRITE_ENABLED === "1";
     const maxUsd = Number(env.TOSHI_DEMO_MAX_USD);
     const riskPct = Number(env.TOSHI_DEMO_GATEWAY_MAX_RISK_PCT);
@@ -202,8 +229,18 @@ export function demoHandler(env = process.env, http = fetch) {
       try {
         const instruments = JSON.parse(env.TOSHI_DEMO_INSTRUMENTS ?? "{}");
         const products = JSON.parse(env.TOSHI_DEMO_PRODUCTS ?? "{}");
-        const binding = createHmac("sha256", env.TOSHI_DEMO_GATEWAY_SECRET)
-          .update(env.TOSHI_ETORO_APP_KEY + "\0" + env.TOSHI_ETORO_USER_KEY).digest("hex");
+        const reference = new URL(req.url ?? route, "http://localhost").searchParams.get("reference_id");
+        if (reference !== null) {
+          if (!uuid.test(reference)) return send(res, 400, { error: "invalid_reference" });
+          try {
+            const receipt = JSON.parse(await readFile(receiptPath(reference), "utf8"));
+            if (!id(receipt.broker_order_id)) return send(res, 404, { error: "receipt_not_found" });
+            return send(res, 200, { binding, receipt });
+          } catch (error) {
+            if (error.code === "ENOENT") return send(res, 404, { error: "receipt_not_found" });
+            return send(res, 503, { error: "receipt_storage_unavailable" });
+          }
+        }
         if (!Object.keys(instruments).length) {
           return send(res, 503, { error: "policy_unavailable" });
         }
@@ -244,6 +281,17 @@ export function demoHandler(env = process.env, http = fetch) {
       });
     }
 
+    const stored = receiptPath(order.reference_id);
+    try {
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      await syncDirectory(join(directory, ".."));
+      // Una intención con un resultado incierto queda reservada tras reiniciar.
+      await writeReceipt(stored, {});
+      await syncDirectory(directory);
+    } catch (error) {
+      return send(res, error.code === "EEXIST" ? 409 : 503, { error: "receipt_claim_unavailable" });
+    }
+
     try {
       const result = await http(etoro + request.path, {
         method: "POST",
@@ -258,9 +306,12 @@ export function demoHandler(env = process.env, http = fetch) {
       if (result.status !== request.status) return send(res, 502, { error: "uncertain" });
       const orderId = request.verify(await result.json());
       if (!id(orderId)) return send(res, 502, { error: "uncertain" });
-      return send(res, 202, {
-        account: "demo", reference_id: order.reference_id, broker_order_id: orderId,
-      });
+      const receipt = { account: "demo", reference_id: order.reference_id, broker_order_id: orderId };
+      const temporary = stored + "." + randomUUID();
+      await writeReceipt(temporary, receipt);
+      await rename(temporary, stored);
+      await syncDirectory(directory);
+      return send(res, 202, receipt);
     } catch {
       return send(res, 502, { error: "uncertain" });
     }

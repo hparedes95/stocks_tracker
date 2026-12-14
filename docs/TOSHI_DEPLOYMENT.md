@@ -157,3 +157,18 @@ comprobar exactamente ese archivo, ejecuta
 Las órdenes CLOSE de Toshi cierran la posición completa y envían
 `UnitsToDeduct: null`. El diario conserva las unidades esperadas para la
 conciliación.
+
+### Recuperación del acuse en 0.2.4
+
+Instala el complemento y el motor compatible durante la misma pausa del
+temporizador. El Gateway reserva cada referencia antes de enviar a eToro
+y guarda el acuse validado antes de contestar al motor. Conserva el
+directorio privado `~/.openclaw/toshi-demo-receipts` del usuario del Gateway
+o la ruta absoluta de `TOSHI_DEMO_RECEIPT_DIR` entre reinicios y despliegues.
+Las referencias pendientes deben conciliarse con la misma vinculación de
+credenciales. El Gateway rechaza un segundo envío de la misma referencia.
+
+El motor usa una consulta autenticada de solo lectura para recuperar un
+acuse perdido y luego verifica la ejecución en eToro. Una reserva
+sin acuse conserva la incertidumbre. No contiene un ID de eToro ni
+se reenvía automáticamente.

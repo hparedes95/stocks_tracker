@@ -1278,3 +1278,58 @@ def test_momentum_comparison_tracks_independent_positions_and_costs(warehouse):
     assert shadow["trades"][0]["estimated_commission_usd"] > 0
     assert 0 < current["realized_net_usd"] < shadow["realized_net_usd"]
     assert shadow["max_observed_drawdown_pct"] > 0
+
+
+def test_demo_recovers_receipt_after_database_lock_without_resending(warehouse, tmp_path, monkeypatch):
+    monkeypatch.setattr(demo_dispatch, "utcnow", lambda: NOW)
+    monkeypatch.setattr(demo_lookup, "utcnow", lambda: NOW + timedelta(minutes=2))
+    policy = demo_cycle.Policy(
+        account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202},
+        capital_basis="demo_equity", min_order_usd=10, cost_reserve_usd=1,
+        max_position_pct=10, max_risk_per_trade_pct=1, max_daily_loss_pct=3,
+        max_drawdown_pct=15, stop_file=tmp_path / "STOP",
+    )
+    demo_cycle.set_state("RUNNING", policy=policy)
+    order = demo_dispatch.Buy(instrument_id=101, usd=10, stop_loss=95, take_profit=105)
+    reference = demo_dispatch.enqueue("accepted-during-lock", order, expires_at=NOW + timedelta(minutes=5))
+    receipt = {"account": "demo", "reference_id": str(reference), "broker_order_id": 42}
+    posts = []
+
+    def post(url, **kwargs):
+        posts.append(kwargs["json"])
+        return SimpleNamespace(status_code=202, content=json.dumps(receipt).encode())
+
+    def get(url, *, params, **kwargs):
+        if url.startswith("https://gateway.example"):
+            assert params == {"reference_id": str(reference)}
+            return SimpleNamespace(status_code=200, json=lambda: {"binding": "fixture", "receipt": receipt})
+        assert params == {"orderId": 42}
+        data = {"accountId": 1234, "orderId": 42, "status": {"id": 3},
+                "action": "open", "transaction": "buy", "requestedAmount": 10,
+                "asset": {"instrumentId": 101, "leverage": 1, "side": "long"},
+                "positionExecutions": [{"positionId": 10, "openingData": {
+                    "orderId": 42, "executionTime": "2026-12-04T12:01:00Z", "units": 0.1, "avgPrice": 100,
+                }}]}
+        return SimpleNamespace(status_code=200, content=json.dumps(data).encode())
+
+    def busy(_receipt):
+        raise db.AlmacenOcupado("bloqueo de ensayo")
+
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(requests, "get", get)
+    with monkeypatch.context() as locked:
+        locked.setattr(demo_dispatch, "persist_acknowledgement", busy)
+        assert demo_dispatch.dispatch(
+            reference, demo_dispatch.OpenClawDemo("https://gateway.example", "fixture"),
+        ) == "uncertain"
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT status, broker_order_id FROM orders").fetchone() == ("claimed", None)
+
+    gateway = demo_dispatch.OpenClawDemo("https://gateway.example", "fixture")
+    broker = demo_market.EtoroDemoMarket("fixture-app", "fixture-user", account_id=1234, customer_id=44)
+    assert demo_cycle.DemoCycle(policy, gateway, broker, binding="fixture").run() == "reconciled"
+    assert demo_dispatch.dispatch(reference, gateway) == "not_queued"
+    assert len(posts) == 1
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT status, broker_order_id FROM orders").fetchone() == ("filled", "42")
+        assert conn.execute("SELECT count(*) FROM fills").fetchone() == (1,)

@@ -43,6 +43,7 @@ from .demo_dispatch import (
     Sell,
     dispatch,
     enqueue,
+    persist_acknowledgement,
 )
 from .demo_equities import MARKET, WATCH_COUNT, ranked_equities
 from .demo_market import EtoroDemoMarket, Portfolio, Quote
@@ -320,7 +321,7 @@ class DemoCycle:
         with db.connect(read_only=True) as conn:
             state = conn.execute("SELECT state, rearm_note FROM bot_state WHERE mode = ?", [MODE]).fetchone()
             outstanding = conn.execute("""
-                SELECT client_order_id FROM orders WHERE mode = ?
+                SELECT client_order_id, broker_order_id FROM orders WHERE mode = ?
                   AND status IN ('claimed', 'acknowledged')
             """, [MODE]).fetchall()
             owned = _owned(conn) if state and state[1] and not outstanding else []
@@ -330,7 +331,14 @@ class DemoCycle:
         if state[1] != self.policy.journal_binding:
             return "risk_binding_changed"
         if outstanding:
-            reconciled = [self.broker.reconcile(UUID(row[0])) for row in outstanding]
+            reconciled = []
+            for client_id, broker_id in outstanding:
+                reference = UUID(client_id)
+                if broker_id is None and isinstance(self.gateway, OpenClawDemo):
+                    receipt = self.gateway.receipt(reference, self.binding)
+                    if receipt is not None:
+                        persist_acknowledgement(receipt)
+                reconciled.append(self.broker.reconcile(reference))
             return "reconciled" if all(reconciled) else "awaiting_reconciliation"
         if state[0] != "RUNNING" or self.policy.stopped:
             return "stopped"

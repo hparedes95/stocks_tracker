@@ -168,6 +168,20 @@ class OpenClawDemo:
             return "la respuesta de OpenClaw no cumple el contrato del complemento"
         return None
 
+    def receipt(self, reference: UUID, binding: str) -> Acknowledgement | None:
+        """Consulta el acuse persistido; esta ruta solo ejecuta un GET."""
+        try:
+            response = self._request("get", params={"reference_id": str(reference)})
+            if response.status_code != 200:
+                return None
+            data = response.json()
+            if data["binding"] != binding:
+                return None
+            receipt = Acknowledgement.model_validate(data["receipt"])
+            return receipt if receipt.reference_id == reference else None
+        except (requests.RequestException, ValueError, TypeError, KeyError):
+            return None
+
     def submit(
         self, order: Buy | Sell | Close, reference: UUID, *, expires_at: datetime
     ) -> Acknowledgement:
@@ -195,6 +209,18 @@ class OpenClawDemo:
         if receipt.reference_id != reference:
             raise DispatchUncertain("Referencia distinta a la orden")
         return receipt
+
+
+def persist_acknowledgement(receipt: Acknowledgement) -> None:
+    with db.connect() as conn:
+        conn.execute("""
+            UPDATE orders SET status = 'acknowledged', broker_order_id = ?, updated_at = ?
+            WHERE mode = ? AND client_order_id = ? AND status = 'claimed' AND broker_order_id IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM orders WHERE mode = ? AND broker_order_id = ? AND client_order_id <> ?
+              )
+        """, [str(receipt.broker_order_id), utcnow(), MODE, str(receipt.reference_id),
+              MODE, str(receipt.broker_order_id), str(receipt.reference_id)])
 
 
 def enqueue(
@@ -302,9 +328,8 @@ def dispatch(reference: UUID, gateway: OpenClawDemo, *, stop_file=None) -> str:
         return "gateway_risk_block" if str(exc) == "account_risk" else "gateway_product_block"
     except DispatchUncertain:
         return "uncertain"
-    with db.connect() as conn:
-        conn.execute("""
-            UPDATE orders SET status = 'acknowledged', broker_order_id = ?, updated_at = ?
-            WHERE mode = ? AND client_order_id = ? AND status = 'claimed'
-        """, [str(receipt.broker_order_id), utcnow(), MODE, str(reference)])
+    try:
+        persist_acknowledgement(receipt)
+    except db.AlmacenOcupado:
+        return "uncertain"
     return "acknowledged"
