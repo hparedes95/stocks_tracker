@@ -106,3 +106,19 @@ diario y los movimientos entre ciclos pueden ocultar ejecuciones o caídas.
 La comparación exige ambas referencias al abrir una posición. El informe
 incluye las ejecuciones, las curvas de patrimonio y la cobertura disponible.
 El comando abre DuckDB en solo lectura y no usa credenciales ni el Gateway.
+
+### Piloto de acciones con señal diaria
+
+El motor calcula la lista de vigilancia de acciones estadounidenses en USD
+con el último ranking completo. Para abrir, exige cierre > MM50 > MM200.
+El margen bruto hasta el objetivo anclado al cierre previo, medido a partir
+del ask reciente, es un supuesto del piloto y no una previsión de retorno.
+Se descuentan la horquilla y los costes configurados al nominal que permite
+la política de riesgo. El Gateway verifica el producto, sus protecciones
+y el límite de costes antes del envío. Mantén los ETF fuera de la política.
+
+El piloto conserva la salida de protección y conciliación. La prueba
+simulada cubre apertura, cierre y su conciliación por ID, una entrada
+descartada por costes y la evaluación fuera de sesión. Antes de activar,
+ensaya el motor sobre una copia de la revisión operativa y conserva los
+ajustes de conciliación y recuperación de acuses del VPS.

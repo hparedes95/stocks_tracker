@@ -45,7 +45,7 @@ from .demo_dispatch import (
     enqueue,
     persist_acknowledgement,
 )
-from .demo_equities import MARKET, WATCH_COUNT, ranked_equities
+from .demo_equities import MARKET, WATCH_COUNT, daily_stock_signal, ranked_equities
 from .demo_market import EtoroDemoMarket, Portfolio, Quote
 from .engine import MAX_BAR_AGE, STOP_LOSS, TAKE_PROFIT, TICKERS, decide, fresh_bars
 from .momentum_observation import evidence as momentum_evidence
@@ -357,13 +357,13 @@ class DemoCycle:
         equities = self.policy.instruments.keys() - set(TICKERS)
         if equities and session_status(MARKET, utcnow())[0]:
             with db.connect(read_only=True) as conn:
-                ranking = ranked_equities(conn, utcnow())
+                ranking = ranked_equities(conn, utcnow(), stocks_only=True)
             held = {position.ticker for position in owned} & equities
             ranks = {ticker: score for ticker, score in ranking.items() if ticker in equities}
             watched.extend(dict.fromkeys([*sorted(held), *list(ranks)[:WATCH_COUNT]]))
         ids = {self.policy.instruments[ticker] for ticker in watched}
         try:
-            quotes = self.provider.fetch_quotes(watched, closed_only=True)
+            quotes = self.provider.fetch_quotes(list(TICKERS), closed_only=True)
         except ProviderError:
             return "signal_feed_unavailable"
 
@@ -403,7 +403,10 @@ class DemoCycle:
         if isinstance(candidate, str):
             return candidate
         ticker, stamp, order, risk_revision = candidate
-        reference = enqueue(f"{STRATEGY}:{ticker}:{stamp.isoformat()}:{order.action}", order,
+        intent = f"{STRATEGY}:{ticker}:{stamp.isoformat()}:{order.action}"
+        if ticker not in TICKERS and isinstance(order, OpenOrder):
+            intent = f"{STRATEGY}:daily:{ticker}:{ranks[ticker][1].isoformat()}:BUY"
+        reference = enqueue(intent, order,
                             expires_at=min(now + ORDER_LIFETIME, stamp + MAX_BAR_AGE), ticker=ticker,
                             cost_reserve_usd=self.policy.order_cost_reserve(order.usd * (order.leverage or 1))
                             if isinstance(order, OpenOrder) else None,
@@ -500,6 +503,7 @@ class DemoCycle:
         ranks = ranks or {}
         has_equities = any(ticker not in TICKERS for ticker in watched)
         equities_open = has_equities and session_status(MARKET, now)[0]
+        entry_window = equities_open and session_status(MARKET, now + ORDER_LIFETIME)[0]
         with transaction() as conn:
             # Una orden en cola que no llegó a reclamarse se vuelve a evaluar
             # desde otra vela. Los envíos reclamados se concilian en run().
@@ -537,6 +541,7 @@ class DemoCycle:
             candidates = {}
             decisions = {}
             previous_bars = {}
+            daily_upside = {}
             run_id = ulid()
             for ticker in watched:
                 bar = bars.get(ticker)
@@ -567,6 +572,37 @@ class DemoCycle:
                         action, reason = "CLOSE", "broker_stop_loss"
                     elif direction * close_price >= direction * target:
                         action, reason = "CLOSE", "broker_take_profit"
+
+                if ticker not in TICKERS and position is None:
+                    reason = "rank_unavailable"
+                    if ticker in ranks and entry_window:
+                        _, ranked_on = ranks[ticker]
+                        option, = self.policy.trade_options[ticker]
+                        signal, reason = daily_stock_signal(conn, ticker, ranked_on, rate.ask, option.take_profit_pct)
+                        if signal is not None:
+                            daily_upside[ticker] = signal * 100
+                            if buy_problem is not None:
+                                reason = buy_problem
+                            elif conn.execute(
+                                "SELECT 1 FROM orders WHERE mode = ? AND intent_id = ?",
+                                [MODE, f"{STRATEGY}:daily:{ticker}:{ranked_on.isoformat()}:BUY"],
+                            ).fetchone():
+                                reason = "daily_entry_already_processed"
+                            elif (rate.ask - rate.bid) / rate.bid > MAX_SPREAD:
+                                reason = "admission_limit"
+                            else:
+                                strength = signal - (rate.ask - rate.bid) / rate.ask
+                                entry = self._entry_order(ticker, "BUY", buy_amount, signal, strength, rate.ask)
+                                if entry is not None:
+                                    order, score = entry
+                                    candidates[ticker] = (now, order, (False, score))
+                                    decisions[ticker] = ("BUY", "positive_net_daily_signal", None, rate)
+                                    continue
+                                reason = "no_signal_after_costs"
+                    elif not entry_window:
+                        reason = "daily_entry_window_closed"
+                    decisions[ticker] = ("HOLD", reason, None, rate)
+                    continue
 
                 if action in ("BUY", "SELL"):
                     entry_price = rate.ask if action == "BUY" else rate.bid
@@ -620,6 +656,8 @@ class DemoCycle:
                 if ticker in ranks:
                     score, ranked_on = ranks[ticker]
                     evidence.update(ranking_score=score, ranking_date=ranked_on.isoformat())
+                if ticker in daily_upside:
+                    evidence["daily_upside_pct"] = daily_upside[ticker]
                 if ticker == selected and isinstance(candidates[ticker][1], OpenOrder):
                     order = candidates[ticker][1]
                     evidence.update(leverage=order.leverage or 1, margin_usd=order.usd,

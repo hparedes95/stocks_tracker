@@ -1013,18 +1013,19 @@ def test_demo_quote_parser_keeps_valid_assets_when_other_quotes_are_invalid(monk
     assert set(broker.quotes({101, 202, 303})) == {101}
 
 
-def test_ranked_equity_trades_during_regular_hours_even_when_eth_has_no_quote(warehouse, tmp_path, monkeypatch):
+@pytest.mark.parametrize("commission", [0.0, 3.0])
+def test_ranked_equity_trades_during_regular_hours_even_when_eth_has_no_quote(warehouse, tmp_path, monkeypatch, commission):
     ticker = "ACME"
     now = datetime(2026, 12, 7, 15, 0)
-    clock = SimpleNamespace(now=now)
-    for module in (demo_cycle, demo_dispatch):
+    clock = SimpleNamespace(now=now, price=101)
+    for module in (demo_cycle, demo_dispatch, demo_lookup):
         monkeypatch.setattr(module, "utcnow", lambda: clock.now)
     policy = demo_cycle.Policy(
         account_id=1234, customer_id=44, instruments={BTC: 101, "ETH-USD": 202, ticker: 303},
         trade_options={ticker: [{"action": "BUY", "settlement": "real", "leverage": 1,
                                  "minimum_margin_usd": 10, "minimum_exposure_usd": 10,
                                  "stop_loss_pct": 3, "take_profit_pct": 5,
-                                 "roundtrip_cost_pct": 0.1, "roundtrip_cost_usd": 0}]},
+                                 "roundtrip_cost_pct": 0.1, "roundtrip_cost_usd": commission}]},
         min_order_usd=10, cost_reserve_usd=1, capital_basis="demo_equity", max_position_pct=10,
         max_risk_per_trade_pct=5, max_daily_loss_pct=10, max_drawdown_pct=10, stop_file=tmp_path / "STOP",
     )
@@ -1037,8 +1038,8 @@ def test_ranked_equity_trades_during_regular_hours_even_when_eth_has_no_quote(wa
             conn.execute("INSERT INTO instruments (ticker, asset_class, currency, exchange) VALUES (?, ?, ?, 'NYSE')",
                          [symbol, asset_class, currency])
             conn.execute("INSERT INTO prices_daily (ticker, date, volume) VALUES (?, '2026-12-04', 1000)", [symbol])
-            conn.execute("INSERT INTO indicators_daily (ticker, date, close, sma200) "
-                         "VALUES (?, '2026-12-04', 100, 90)", [symbol])
+            conn.execute("INSERT INTO indicators_daily (ticker, date, close, sma50, sma200) "
+                         "VALUES (?, '2026-12-04', 100, 95, 90)", [symbol])
             conn.execute("INSERT INTO factor_scores (ticker, date, weights_hash, composite) "
                          "VALUES (?, '2026-12-04', ?, ?)", [symbol, weights, score])
         assert list(demo_equities.ranked_equities(conn, now)) == ["FUND", ticker]
@@ -1049,7 +1050,7 @@ def test_ranked_equity_trades_during_regular_hours_even_when_eth_has_no_quote(wa
     def rates(ids):
         subscriptions.append(ids)
         return {instrument: demo_market.Quote(instrumentId=instrument, quoteType="realtime", date=clock.now,
-                                              bid=101, ask=101) for instrument in ids if instrument != 202}
+                                              bid=clock.price, ask=clock.price) for instrument in ids if instrument != 202}
 
     def candles(tickers, *, closed_only):
         assert closed_only
@@ -1061,26 +1062,69 @@ def test_ranked_equity_trades_during_regular_hours_even_when_eth_has_no_quote(wa
 
     def submit(order, reference, *, expires_at):
         sent.append(order)
-        return demo_dispatch.Acknowledgement(account="demo", reference_id=reference, broker_order_id=42)
+        return demo_dispatch.Acknowledgement(account="demo", reference_id=reference, broker_order_id=41 + len(sent))
 
+    broker = demo_market.EtoroDemoMarket("fixture", "fixture", account_id=1234, customer_id=44)
+    monkeypatch.setattr(broker, "portfolio", lambda: portfolio)
+    monkeypatch.setattr(broker, "quotes", rates)
     runner = demo_cycle.DemoCycle(policy, SimpleNamespace(readiness_problem=lambda *_a, **_kw: None, submit=submit),
-                                  SimpleNamespace(portfolio=lambda: portfolio, quotes=rates), binding="fixture",
-                                  provider=SimpleNamespace(fetch_quotes=candles))
+                                  broker, binding="fixture", provider=SimpleNamespace(fetch_quotes=candles))
     clock.now = now.replace(hour=13)
     assert runner.run() == "hold"
     assert subscriptions[-1] == {101, 202}
-    clock.now = now - timedelta(minutes=5)
-    assert runner.run() == "hold"
     clock.now = now
-    assert runner.run() == "acknowledged"
-    opening, = sent
-    assert opening.instrument_id == 303 and opening.action == "BUY" and opening.leverage == 1
+    assert runner.run() == ("hold" if commission else "acknowledged")
+    if commission:
+        assert sent == []
+    else:
+        opening, = sent
+        assert opening.instrument_id == 303 and opening.action == "BUY" and opening.leverage == 1
     with db.connect(read_only=True) as conn:
         rows = conn.execute("SELECT ticker, decision, reason_code FROM decision_log WHERE logged_at = ?", [now])
         assert dict((symbol, (action, reason)) for symbol, action, reason in rows.fetchall()) == {
             BTC: ("HOLD", "no_signal"), "ETH-USD": ("HOLD", "broker_data_unavailable"),
-            ticker: ("BUY", "positive_momentum"),
+            ticker: ("HOLD", "no_signal_after_costs") if commission else ("BUY", "positive_net_daily_signal"),
         }
+
+    if commission:
+        return
+
+    def execution_stamp():
+        return (clock.now - timedelta(minutes=4)).replace(tzinfo=UTC).isoformat()
+
+    def report(path, *, params=None):
+        if params == {"orderId": 42}:
+            data = {
+                "accountId": 1234, "orderId": 42, "status": {"id": 3}, "action": "open",
+                "transaction": "buy", "requestedAmount": opening.usd,
+                "asset": {"instrumentId": 303, "leverage": 1, "side": "long", "settlementType": "real"},
+                "positionExecutions": [{"positionId": 10, "openingData": {
+                    "orderId": 42, "executionTime": execution_stamp(), "units": 0.4, "avgPrice": 101,
+                }}],
+            }
+        else:
+            assert path.endswith("/demo/close-orders/43")
+            data = {"CID": 44, "orderID": 43, "statusID": 3, "instrumentID": 303,
+                    "positions": [{"positionID": 10, "occurred": execution_stamp(),
+                                   "units": 0.4, "rate": 95}]}
+        return json.dumps(data).encode()
+
+    monkeypatch.setattr(broker, "_get", report)
+    clock.now += timedelta(minutes=5)
+    assert runner.run() == "reconciled"
+    portfolio = demo_market.Portfolio(credit=1000 - opening.usd, orders=[], ordersForOpen=[], ordersForClose=[],
+                                      positions=[{"positionID": 10, "instrumentID": 303, "units": 0.4,
+                                                  "amount": opening.usd, "unrealizedPnL": {"pnL": 0},
+                                                  "isBuy": True, "leverage": 1}])
+    clock.now += timedelta(minutes=5)
+    clock.price = 95
+    assert runner.run() == "acknowledged"
+    assert isinstance(sent[-1], demo_dispatch.Close)
+    clock.now += timedelta(minutes=5)
+    assert runner.run() == "reconciled"
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM fills WHERE ticker = ?", [ticker]).fetchone() == (2,)
+        assert demo_cycle._owned(conn) == []
 
 
 @pytest.mark.parametrize(("cash", "daily_room", "drawdown_room", "budget", "expected"), [
