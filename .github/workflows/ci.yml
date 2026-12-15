@@ -57,6 +57,10 @@ jobs:
         if: always()
         run: uv run --extra dev --locked pytest -q --cov=src/stocks_tracker --cov-branch --cov-report=term-missing
 
+      - name: OpenClaw Demo transport tests
+        if: ${{ always() && matrix.primary }}
+        run: node --test integrations/openclaw-toshi/index.test.mjs
+
       - name: Dependency audit
         if: ${{ always() && matrix.primary }}
         run: |

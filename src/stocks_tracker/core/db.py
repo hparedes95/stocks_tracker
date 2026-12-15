@@ -62,35 +62,37 @@ def _abrir(path: Path, read_only: bool = False) -> duckdb.DuckDBPyConnection:
     """
     deadline = time.monotonic() + _MODE_WAIT_SECONDS
     delay = 0.05
-    try:
-        while True:
-            try:
-                return duckdb.connect(str(path), read_only=read_only)
-            except duckdb.ConnectionException as exc:
-                # Streamlit sessions share an interpreter. DuckDB rejects
-                # overlapping read-only and read-write handles on this file.
-                if 'different configuration than existing connections' not in str(exc).lower():
-                    raise
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise AlmacenOcupado(
-                        'Otra tarea de Stocks Tracker sigue usando la base de datos. '
-                        'Espera a que termine y vuelve a actualizar el análisis.'
-                    ) from exc
-                time.sleep(min(delay, remaining))
-                delay = min(0.5, delay * 2)
-    except duckdb.IOException as exc:
-        if not _es_bloqueo(path, exc):
-            raise
-        raise AlmacenOcupado(
-            "El almacen de datos ya esta abierto por otro proceso, y DuckDB "
-            "solo admite uno a la vez.\n"
-            "  Lo habitual: tienes el DASHBOARD abierto. Cierralo y repite "
-            "esto mismo.\n"
-            "  Si no lo tienes abierto, puede haber quedado un proceso "
-            "colgado: cierra las ventanas de Stocks Tracker, o reinicia.\n"
-            f"  Detalle de DuckDB: {exc}"
-        ) from exc
+    wait_on_lock = os.environ.get("STOCKS_TRACKER_DB_WAIT_ON_LOCK") == "1"
+    while True:
+        try:
+            return duckdb.connect(str(path), read_only=read_only)
+        except duckdb.ConnectionException as exc:
+            # Streamlit sessions share an interpreter. DuckDB rejects
+            # overlapping read-only and read-write handles on this file.
+            if 'different configuration than existing connections' not in str(exc).lower():
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AlmacenOcupado(
+                    'Otra tarea de Stocks Tracker sigue usando la base de datos. '
+                    'Espera a que termine y vuelve a actualizar el análisis.'
+                ) from exc
+        except duckdb.IOException as exc:
+            if not _es_bloqueo(path, exc):
+                raise
+            remaining = deadline - time.monotonic()
+            if not wait_on_lock or remaining <= 0:
+                raise AlmacenOcupado(
+                    "El almacen de datos ya esta abierto por otro proceso, y DuckDB "
+                    "solo admite uno a la vez.\n"
+                    "  Lo habitual: tienes el DASHBOARD abierto. Cierralo y repite "
+                    "esto mismo.\n"
+                    "  Si no lo tienes abierto, puede haber quedado un proceso "
+                    "colgado: cierra las ventanas de Stocks Tracker, o reinicia.\n"
+                    f"  Detalle de DuckDB: {exc}"
+                ) from exc
+        time.sleep(min(delay, remaining))
+        delay = min(0.5, delay * 2)
 
 
 EXIT_OCUPADO = 75

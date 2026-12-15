@@ -56,6 +56,17 @@ def sessions(name, start, end):
     return result.tz_localize(None) if result.tz is not None else result
 
 
+def session_status(name, now):
+    """Return whether the regular session is open and the last completed session date."""
+    stamp = pd.Timestamp(now).floor('min')
+    stamp = stamp.tz_localize('UTC') if stamp.tzinfo is None else stamp.tz_convert('UTC')
+    calendar = _calendar(name, stamp.year, stamp.year)
+    session = calendar.date_to_session(stamp.tz_localize(None).normalize(), direction='previous')
+    if calendar.session_close(session) > stamp:
+        session = calendar.previous_session(session)
+    return calendar.is_open_on_minute(stamp), session.date()
+
+
 def dates_for_horizon(name, signal, horizon):
     if horizon not in (21, 63, 126):
         raise ValueError('Horizonte no admitido')

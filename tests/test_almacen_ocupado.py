@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 import duckdb
 import pytest
@@ -42,7 +42,7 @@ def almacen(tmp_path, monkeypatch):
 
 
 @contextmanager
-def _otro_proceso_lo_tiene(path):
+def _otro_proceso_lo_tiene(path, *, read_only=False):
     """Sujeta el almacen desde OTRO proceso, que es el caso real.
 
     Tiene que ser otro proceso: DuckDB deja abrir dos veces el mismo fichero
@@ -52,11 +52,11 @@ def _otro_proceso_lo_tiene(path):
     """
     guion = (
         "import duckdb, sys, time\n"
-        "c = duckdb.connect(sys.argv[1])\n"
+        "c = duckdb.connect(sys.argv[1], read_only=sys.argv[2] == '1')\n"
         "print('listo', flush=True)\n"
         "time.sleep(30)\n"
     )
-    hijo = subprocess.Popen([sys.executable, "-c", guion, str(path)],
+    hijo = subprocess.Popen([sys.executable, "-c", guion, str(path), str(int(read_only))],
                             stdout=subprocess.PIPE, text=True)
     try:
         hijo.stdout.readline()          # espera a que lo tenga cogido
@@ -92,6 +92,30 @@ def test_connect_tambien_lo_traduce(almacen):
             conn.execute("SELECT 1")
 
 
+def test_daily_writer_waits_and_continues_after_panel_read(almacen, monkeypatch):
+    monkeypatch.setenv("STOCKS_TRACKER_DB_WAIT_ON_LOCK", "1")
+    waits = []
+    with ExitStack() as panel:
+        panel.enter_context(_otro_proceso_lo_tiene(almacen, read_only=True))
+
+        def finish_panel_read(delay):
+            waits.append(delay)
+            panel.close()
+
+        monkeypatch.setattr(db.time, "sleep", finish_panel_read)
+        with db.connect() as conn:
+            conn.execute("CREATE TABLE write_verified (value INTEGER)")
+    assert len(waits) == 1
+
+
+def test_daily_writer_keeps_temporary_error_when_panel_read_does_not_finish(almacen, monkeypatch):
+    monkeypatch.setenv("STOCKS_TRACKER_DB_WAIT_ON_LOCK", "1")
+    monkeypatch.setattr(db, "_MODE_WAIT_SECONDS", 0)
+    with _otro_proceso_lo_tiene(almacen, read_only=True), pytest.raises(db.AlmacenOcupado):
+        with db.connect():
+            pytest.fail("No se debe abrir DuckDB mientras otro proceso lo mantiene ocupado")
+
+
 def test_los_demas_fallos_de_disco_no_se_disfrazan(almacen, monkeypatch):
     """Un disco lleno o un fichero corrupto NO son el dashboard abierto.
 
@@ -101,6 +125,7 @@ def test_los_demas_fallos_de_disco_no_se_disfrazan(almacen, monkeypatch):
     def revienta(*a, **k):
         raise duckdb.IOException("disk is full")
 
+    monkeypatch.setenv("STOCKS_TRACKER_DB_WAIT_ON_LOCK", "1")
     monkeypatch.setattr(db.duckdb, "connect", revienta)
     with pytest.raises(duckdb.IOException) as fallo:
         db.migrate()

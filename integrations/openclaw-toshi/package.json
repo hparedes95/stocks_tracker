@@ -1,0 +1,8 @@
+{
+  "name": "stocks-tracker-toshi-demo",
+  "version": "0.2.6",
+  "private": true,
+  "type": "module",
+  "files": ["dist/", "openclaw.plugin.json"],
+  "openclaw": { "extensions": ["./dist/index.js"] }
+}

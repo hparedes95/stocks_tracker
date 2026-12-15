@@ -67,6 +67,8 @@ pages = {
                 icon=":material/lightbulb:", url_path="asesor", default=True),
         st.Page("pages/13_prediccion.py", title="Predicción y escenarios",
                 icon=":material/query_stats:", url_path="prediccion"),
+        st.Page("pages/16_toshi.py", title="Toshi",
+                icon=":material/monitoring:", url_path="toshi"),
     ],
     "Mercado": [
         st.Page("pages/1_que_se_mueve_hoy.py", title="Qué se mueve hoy",

@@ -358,12 +358,14 @@ if not holding_reports:
     st.info('No hay posiciones abiertas para analizar. Conecta tu cartera o añade tus posiciones.')
 if holding_reports:
     research_summary(holding_reports, horizon=profile['horizon_months'])
+    chart_tickers = tuple(sorted({holding['ticker'] for holding in holding_reports if holding['metrics']}))
+    histories = da.get_price_histories(chart_tickers, days=253)
     with st.container(key='holdings-grid'):
         for start in range(0, len(holding_reports), 2):
             columns = st.columns(2)
             for column, holding in zip(columns, holding_reports[start:start + 2], strict=False):
                 with column:
-                    prices = da.get_price_history(holding['ticker'], days=253) if holding['metrics'] else None
+                    prices = histories.get(holding['ticker']) if holding['metrics'] else None
                     render_holding_card(holding, prices=prices)
 
 _render_saved_recommendations()

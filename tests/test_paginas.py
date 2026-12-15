@@ -51,7 +51,7 @@ PAGINAS = sorted(
 # Si esto deja de cuadrar es que se ha anadido o quitado una pagina, y hay que
 # mirar si la nueva entra aqui. Un descubrimiento por glob que se queda a cero
 # pasaria en verde sin comprobar nada.
-ESPERADAS = 13
+ESPERADAS = 14
 
 HOY = date(2026, 8, 20)
 
@@ -82,7 +82,7 @@ def _pintar(ruta: pathlib.Path):
     return prueba
 
 
-def test_estan_las_trece_paginas():
+def test_estan_las_catorce_paginas():
     assert len(PAGINAS) == ESPERADAS, [p.name for p in PAGINAS]
 
 
