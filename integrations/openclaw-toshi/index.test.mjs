@@ -274,12 +274,14 @@ test("cash orders require fresh quotes and stops and targets within broker range
     stop_loss: 97, take_profit: 105, cost_limit_usd: 2.25 };
   let posts = 0;
   let age = 0;
+  let includeZone = true;
   const ranges = { minStopLossPercentage: 10, maxStopLossPercentage: 100,
     minTakeProfitPercentage: 0, maxTakeProfitPercentage: 100 };
   const transport = async (url) => {
     if (url.includes("/market-data/rates?")) {
       return { status: 200, json: async () => ({ results: [{
-        instrumentId: 101, quoteType: "realtime", date: new Date(Date.now() - age).toISOString(),
+        instrumentId: 101, quoteType: "realtime",
+        date: new Date(Date.now() - age).toISOString().slice(0, includeZone ? undefined : -1),
         bid: 99.99, ask: 100,
       }] }) };
     }
@@ -312,5 +314,9 @@ test("cash orders require fresh quotes and stops and targets within broker range
   assert.equal(posts, 0);
   ranges.maxTakeProfitPercentage = 5;
   assert.equal((await invoke(transport, order, env)).status, 202);
-  assert.equal(posts, 1);
+  includeZone = false;
+  assert.equal((await invoke(transport, order, env)).status, 202);
+  age = 61_000;
+  assert.equal((await invoke(transport, order, env)).status, 409);
+  assert.equal(posts, 2);
 });

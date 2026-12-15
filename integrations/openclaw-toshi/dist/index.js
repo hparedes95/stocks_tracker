@@ -118,7 +118,11 @@ async function cashEntryAsk(http, env, instrumentId) {
   const matches = results.filter((row) => row.instrumentId === instrumentId);
   if (matches.length !== 1) return null;
   const [quote] = matches;
-  const age = Date.now() - Date.parse(quote.date);
+  if (typeof quote.date !== "string"
+      || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$/.test(quote.date)) return null;
+  // eToro puede omitir la zona en las cotizaciones UTC.
+  const timestamp = /(?:Z|[+-]\d{2}:\d{2})$/.test(quote.date) ? quote.date : quote.date + "Z";
+  const age = Date.now() - Date.parse(timestamp);
   if (quote.quoteType !== "realtime" || !Number.isFinite(age) || age < 0 || age > 60_000
       || !positive(quote.bid) || !positive(quote.ask) || quote.ask < quote.bid) return null;
   return quote.ask;
