@@ -109,6 +109,31 @@ function etoroHeaders(env, reference) {
   };
 }
 
+async function cashEntryAsk(http, env, instrumentId) {
+  const response = await http(etoro + "/api/v2/market-data/rates?instrumentIds=" + instrumentId, {
+    method: "GET", headers: etoroHeaders(env, randomUUID()), redirect: "error", signal: AbortSignal.timeout(3000),
+  });
+  if (response.status !== 200) return null;
+  const { results } = await response.json();
+  const matches = results.filter((row) => row.instrumentId === instrumentId);
+  if (matches.length !== 1) return null;
+  const [quote] = matches;
+  const age = Date.now() - Date.parse(quote.date);
+  if (quote.quoteType !== "realtime" || !Number.isFinite(age) || age < 0 || age > 60_000
+      || !positive(quote.bid) || !positive(quote.ask) || quote.ask < quote.bid) return null;
+  return quote.ask;
+}
+
+function cashProtectionFits(order, product, ask) {
+  if (ask === null || order.stop_loss >= ask || order.take_profit <= ask) return false;
+  const within = (value, min, max) => Number.isFinite(min) && Number.isFinite(max)
+    && min >= 0 && max >= min && value >= min - 1e-8 && value <= max + 1e-8;
+  return within((1 - order.stop_loss / ask) * 100,
+    product.minStopLossPercentage, product.maxStopLossPercentage)
+    && within((order.take_profit / ask - 1) * 100,
+      product.minTakeProfitPercentage, product.maxTakeProfitPercentage);
+}
+
 async function productAllows(http, env, order, body, costLimit) {
   async function preview(endpoint, input) {
     const response = await http(etoro + "/api/v2/trading/info/demo/" + endpoint, {
@@ -121,9 +146,11 @@ async function productAllows(http, env, order, body, costLimit) {
   }
 
   try {
-    const [eligibility, estimate] = await Promise.all([
+    const cash = order.settlement === "real";
+    const [eligibility, estimate, ask] = await Promise.all([
       preview("eligibility", { instrumentIds: [order.instrument_id], currency: "USD" }),
       preview("costs", body),
+      cash ? cashEntryAsk(http, env, order.instrument_id) : null,
     ]);
     if (eligibility.currency?.toUpperCase() !== "USD" || eligibility.eligibilities.length !== 1) return false;
     const [instrument] = eligibility.eligibilities;
@@ -139,6 +166,7 @@ async function productAllows(http, env, order, body, costLimit) {
       && product.leverageValues.includes(order.leverage)
       && Number.isFinite(product.minPositionAmount) && product.minPositionAmount >= 0
       && order.usd >= product.minPositionAmount
+      && (!cash || cashProtectionFits(order, product, ask))
     ));
     if (!supported || estimate.instrumentId !== order.instrument_id || !Array.isArray(estimate.costs)
         || !estimate.costs.length || !estimate.costs.every(

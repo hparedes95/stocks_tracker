@@ -267,3 +267,50 @@ test("recovers a durable receipt and never posts the same reference again", asyn
   assert.deepEqual(recovered.body.receipt, reply.body);
   assert.equal(posts, 1);
 });
+
+test("cash orders require fresh quotes and stops and targets within broker ranges", async () => {
+  const env = { ...environment, TOSHI_DEMO_PRODUCTS: '{"101":{"BUY":{"real":[1]}}}' };
+  const order = { ...purchase(), leverage: 1, settlement: "real",
+    stop_loss: 97, take_profit: 105, cost_limit_usd: 2.25 };
+  let posts = 0;
+  let age = 0;
+  const ranges = { minStopLossPercentage: 10, maxStopLossPercentage: 100,
+    minTakeProfitPercentage: 0, maxTakeProfitPercentage: 100 };
+  const transport = async (url) => {
+    if (url.includes("/market-data/rates?")) {
+      return { status: 200, json: async () => ({ results: [{
+        instrumentId: 101, quoteType: "realtime", date: new Date(Date.now() - age).toISOString(),
+        bid: 99.99, ask: 100,
+      }] }) };
+    }
+    if (url.endsWith("/eligibility")) {
+      return { status: 200, json: async () => ({ currency: "USD", eligibilities: [{
+        instrumentId: 101, minPositionExposure: 10, allowOpenPosition: true, allowClosePosition: true,
+        allowedOrderQuantityType: "all", leverageConfigs: [{
+          direction: "LONG", settlementType: "real", isPotential: false, allowStopLossTakeProfit: true,
+          leverageValues: [1], minPositionAmount: 10, ...ranges,
+        }],
+      }] }) };
+    }
+    if (url.endsWith("/costs")) {
+      return { status: 200, json: async () => ({ instrumentId: 101, costs: [{ currency: "USD", value: 1 }] }) };
+    }
+    assert.ok(url.endsWith("/execution/demo/orders"));
+    posts += 1;
+    return { status: 202, json: async () => ({ referenceId: reference, orderId: 42 }) };
+  };
+  assert.equal((await invoke(transport, order, env)).status, 409);
+  ranges.minStopLossPercentage = 3;
+  ranges.maxTakeProfitPercentage = 4;
+  assert.equal((await invoke(transport, order, env)).status, 409);
+  ranges.maxTakeProfitPercentage = 5;
+  age = 61_000;
+  assert.equal((await invoke(transport, order, env)).status, 409);
+  age = 0;
+  delete ranges.maxTakeProfitPercentage;
+  assert.equal((await invoke(transport, order, env)).status, 409);
+  assert.equal(posts, 0);
+  ranges.maxTakeProfitPercentage = 5;
+  assert.equal((await invoke(transport, order, env)).status, 202);
+  assert.equal(posts, 1);
+});

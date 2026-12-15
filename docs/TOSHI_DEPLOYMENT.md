@@ -172,3 +172,9 @@ El motor usa una consulta autenticada de solo lectura para recuperar un
 acuse perdido y luego verifica la ejecución en eToro. Una reserva
 sin acuse conserva la incertidumbre. No contiene un ID de eToro ni
 se reenvía automáticamente.
+
+En 0.2.5, las aperturas explícitas al contado x1 requieren un bid/ask de
+eToro de hasta 60 segundos y rangos de stop y objetivo completos. El
+Gateway calcula las distancias desde el ask y rechaza el producto antes
+del envío cuando algún nivel queda fuera de rango. El precio ejecutado
+puede diferir del ask observado.
