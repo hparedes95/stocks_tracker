@@ -58,6 +58,7 @@ class Position:
 @dataclass
 class Account:
     trial: Trial
+    require_cost_coverage: bool = False
     cash: float = field(init=False)
     peak: float = field(init=False)
     previous: float = field(init=False)
@@ -70,6 +71,7 @@ class Account:
     marks: dict = field(default_factory=dict)
     closed: list = field(default_factory=list)
     snapshots: list = field(default_factory=list)
+    candidates_below_cost: int = 0
 
     def __post_init__(self):
         self.cash = self.peak = self.previous = self.day_start = self.trial.capital
@@ -140,6 +142,13 @@ class Account:
                 if strength > 0 and (ask - bid) / bid <= MAX_SPREAD and (
                     abs(ask / context["price"] - 1) <= MAX_DIVERGENCE
                 ):
+                    if self.require_cost_coverage:
+                        # Coste de abrir al ask y liquidar a bid, con gastos en ambos lados.
+                        entry = ask * (1 + self.trial.slippage) * (1 + self.trial.commission)
+                        exit_value = bid * (1 - self.trial.slippage) * (1 - self.trial.commission)
+                        if change / 100 <= entry / exit_value - 1:
+                            self.candidates_below_cost += 1
+                            continue
                     buying.append((-strength, ticker))
         if closing:
             _, ticker, reason = min(closing)
@@ -166,11 +175,14 @@ class Account:
         self.snapshots.append({"at": stamp, "equity_usd": self.equity()})
 
     def report(self):
-        return {
+        result = {
             "closed_trades": len(self.closed), "realized_net_usd": sum(row["net_usd"] for row in self.closed),
             "ending_equity_usd": self.equity(), "max_observed_drawdown_pct": self.drawdown,
             "open_positions": sorted(self.positions), "trades": self.closed, "equity": self.snapshots,
         }
+        if self.require_cost_coverage:
+            result["candidates_below_cost"] = self.candidates_below_cost
+        return result
 
 
 def parse_time(value):
@@ -185,7 +197,7 @@ def valid_quote(context):
     return all(isinstance(value, (int, float)) and math.isfinite(value) for value in (bid, ask)) and 0 < bid <= ask
 
 
-def compare(conn, since, until, trial):
+def compare(conn, since, until, trial, *, cost_filter=False):
     rows = conn.execute("""
         SELECT logged_at, run_id, ticker, context
         FROM decision_log
@@ -193,7 +205,13 @@ def compare(conn, since, until, trial):
           AND (try_cast(context AS JSON)->'momentum_30m') IS NOT NULL
         ORDER BY logged_at, run_id, ticker, decision_id
     """, [MODE, *TICKERS, since, until]).fetchall()
-    accounts = {"previous_bar": Account(trial), "momentum_30m": Account(trial)}
+    rules = {"current": "previous_bar", "momentum_30m": "momentum_30m"}
+    accounts = {name: Account(trial) for name in rules}
+    if cost_filter:
+        for name, rule in tuple(rules.items()):
+            filtered = f"{name}_cost_filter"
+            rules[filtered] = rule
+            accounts[filtered] = Account(trial, require_cost_coverage=True)
     cycles = usable = paired = 0
     for (stamp, _), group in groupby(rows, key=lambda row: row[:2]):
         cycles += 1
@@ -205,12 +223,11 @@ def compare(conn, since, until, trial):
         paired += sum((context.get("previous_bar") or {}).get("return_pct") is not None
                       and (context.get("momentum_30m") or {}).get("return_pct") is not None
                       for context in observations.values())
-        for rule, account in accounts.items():
-            account.step(stamp, observations, rule)
+        for name, account in accounts.items():
+            account.step(stamp, observations, rules[name])
     return {"since_utc": since, "until_utc_exclusive": until, "cycles": cycles, "cycles_with_quotes": usable,
             "observations_with_both_references": paired, "trial": vars(trial),
-            "strategies": {"current": accounts["previous_bar"].report(),
-                           "momentum_30m": accounts["momentum_30m"].report()}}
+            "strategies": {name: account.report() for name, account in accounts.items()}}
 
 
 def main():
@@ -220,6 +237,7 @@ def main():
     parser.add_argument("--until", required=True, help="Fin exclusivo ISO 8601")
     parser.add_argument("--commission-bps", type=float, required=True, help="Supuesto de comisión por lado")
     parser.add_argument("--slippage-bps", type=float, required=True, help="Supuesto de deslizamiento por lado")
+    parser.add_argument("--cost-filter", action="store_true", help="Añade dos variantes con filtro de costes")
     args = parser.parse_args()
     since, until = parse_time(args.since), parse_time(args.until)
     if since >= until or not all(0 <= value < 10_000 for value in (args.commission_bps, args.slippage_bps)):
@@ -228,7 +246,7 @@ def main():
         parser.error("La copia de DuckDB no existe.")
     trial = Trial(commission_bps=args.commission_bps, slippage_bps=args.slippage_bps)
     with duckdb.connect(str(args.db), read_only=True) as conn:
-        result = compare(conn, since, until, trial)
+        result = compare(conn, since, until, trial, cost_filter=args.cost_filter)
     print(json.dumps(result, default=lambda stamp: stamp.isoformat(timespec="microseconds") + "Z",
                      ensure_ascii=False, indent=2, allow_nan=False))
 

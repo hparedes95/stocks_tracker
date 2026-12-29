@@ -1311,6 +1311,10 @@ def test_momentum_comparison_tracks_independent_positions_and_costs(warehouse):
         costs = Trial(commission_bps=100, slippage_bps=5)
         result = compare(conn, NOW, NOW + timedelta(minutes=15), costs)
         assert result == compare(conn, NOW, NOW + timedelta(minutes=15), costs)
+        filtered = compare(conn, NOW, NOW + timedelta(minutes=15), costs, cost_filter=True)["strategies"]
+        without_fees = compare(
+            conn, NOW, NOW + timedelta(minutes=15), Trial(slippage_bps=5), cost_filter=True,
+        )["strategies"]
         assert conn.execute("SELECT COUNT(*) FROM orders").fetchone() == (0,)
     assert result["cycles"] == result["observations_with_both_references"] == 3
     current = result["strategies"]["current"]
@@ -1322,6 +1326,13 @@ def test_momentum_comparison_tracks_independent_positions_and_costs(warehouse):
     assert shadow["trades"][0]["estimated_commission_usd"] > 0
     assert 0 < current["realized_net_usd"] < shadow["realized_net_usd"]
     assert shadow["max_observed_drawdown_pct"] > 0
+    for name in ("current", "momentum_30m"):
+        assert filtered[name] == result["strategies"][name]
+        candidate = filtered[f"{name}_cost_filter"]
+        assert candidate["candidates_below_cost"] == 1
+        assert candidate["closed_trades"] == 0
+        assert candidate["open_positions"] == []
+        assert without_fees[f"{name}_cost_filter"]["closed_trades"] == 1
 
 
 def test_demo_recovers_receipt_after_database_lock_without_resending(warehouse, tmp_path, monkeypatch):

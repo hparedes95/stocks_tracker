@@ -122,3 +122,10 @@ simulada cubre apertura, cierre y su conciliación por ID, una entrada
 descartada por costes y la evaluación fuera de sesión. Antes de activar,
 ensaya el motor sobre una copia de la revisión operativa y conserva los
 ajustes de conciliación y recuperación de acuses del VPS.
+
+Con `--cost-filter`, el comparador añade una cartera por regla. Cada
+variante exige que el impulso observado supere el movimiento necesario
+para cubrir el bid/ask, la comisión y el deslizamiento en ambos lados.
+El impulso sirve como umbral del ensayo. El informe cuenta las señales
+por ciclo que quedan por debajo de ese coste. Evalúa las curvas de
+patrimonio y la cantidad de cierres en un periodo posterior al analizado.
