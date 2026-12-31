@@ -57,7 +57,7 @@ def test_every_registered_route_has_a_shared_orientation():
     main = (project_root() / 'src/stocks_tracker/app/main.py').read_text(encoding='utf-8')
     titles = set(re.findall(r'title="([^"]+)"', main)) - {'Stocks Tracker'}
     assert titles == set(design.PAGE_DESCRIPTIONS)
-    assert len(titles) == 13
+    assert len(titles) == 14
 
 
 def test_native_panels_preserve_keys_and_controls(monkeypatch):

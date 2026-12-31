@@ -24,7 +24,7 @@ OHLCV_COLUMNS = [
 
 QUOTE_COLUMNS = [
     "ticker", "as_of", "price", "previous_close", "change_pct",
-    "day_high", "day_low", "volume", "currency",
+    "day_high", "day_low", "volume", "currency", "bar_closed_at",
 ]
 
 FUNDAMENTALS_COLUMNS = [

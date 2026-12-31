@@ -194,25 +194,29 @@ def comprobar_splits(precios: pd.DataFrame,
     if splits.empty:
         return fuera
 
+    # Prepara cada serie una vez, aunque tenga varios splits en el histórico.
+    series = {}
+    for ticker, rows in precios[precios["ticker"].isin(splits["ticker"])].groupby("ticker", sort=False):
+        serie = rows.sort_values("date")
+        series[ticker] = (pd.DatetimeIndex(pd.to_datetime(serie["date"])), serie["close"])
+
     for fila in splits.itertuples():
         ratio = float(fila.value)
         if not np.isfinite(ratio) or ratio <= 0:
             continue
-        serie = precios[precios["ticker"] == fila.ticker].sort_values("date")
-        if serie.empty:
+        if fila.ticker not in series:
             continue
 
         cuando = pd.Timestamp(fila.date)
-        fechas = pd.to_datetime(serie["date"])
-        anteriores = serie[fechas < cuando]
-        el_dia = serie[fechas == cuando]
-        if anteriores.empty or el_dia.empty:
+        fechas, cierres = series[fila.ticker]
+        indice = fechas.searchsorted(cuando)
+        if indice == 0 or indice == len(fechas) or fechas[indice] != cuando:
             # Un split anterior al historico que tenemos no se puede comprobar,
             # y decir que "pasa" seria mentir sobre algo que no se ha mirado.
             continue
 
-        antes = float(pd.to_numeric(anteriores["close"], errors="coerce").iloc[-1])
-        despues = float(pd.to_numeric(el_dia["close"], errors="coerce").iloc[0])
+        antes = float(pd.to_numeric(cierres.iloc[indice - 1], errors="coerce"))
+        despues = float(pd.to_numeric(cierres.iloc[indice], errors="coerce"))
         if not (np.isfinite(antes) and np.isfinite(despues)) or despues <= 0:
             continue
 

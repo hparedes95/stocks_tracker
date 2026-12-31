@@ -358,7 +358,7 @@ class YFinanceProvider:
     # ------------------------------------------------------------------
     # Cotizacion intradia
     # ------------------------------------------------------------------
-    def fetch_quotes(self, tickers: list[str]) -> pd.DataFrame:
+    def fetch_quotes(self, tickers: list[str], *, closed_only: bool = False) -> pd.DataFrame:
         """Precio actual y cierre anterior, en UNA peticion para todos.
 
         Se usa `yf.download` con velas de un minuto sobre dos dias en lugar de
@@ -392,6 +392,7 @@ class YFinanceProvider:
             raise ProviderError(f"No se pudieron leer cotizaciones: {exc}") from exc
 
         rows = []
+        fetched_at = utcnow()
         multi = isinstance(raw.columns, pd.MultiIndex)
         for ticker in tickers:
             try:
@@ -401,7 +402,17 @@ class YFinanceProvider:
             if sub is None or sub.empty or "Close" not in sub.columns:
                 continue
 
-            closes = sub["Close"].dropna()
+            closes = sub["Close"].dropna().sort_index()
+            # Yahoo etiqueta la vela de un minuto por su inicio.
+            close_times = (
+                closes.index.tz_convert("UTC") + pd.Timedelta(minutes=1)
+                if isinstance(closes.index, pd.DatetimeIndex) and closes.index.tz is not None
+                else None
+            )
+            if closed_only:
+                if close_times is None:
+                    continue
+                closes = closes[close_times <= fetched_at.tz_localize("UTC")]
             if closes.empty:
                 continue
 
@@ -422,7 +433,9 @@ class YFinanceProvider:
             rows.append(
                 {
                     "ticker": ticker,
-                    "as_of": utcnow(),
+                    "as_of": fetched_at,
+                    "bar_closed_at": (today.index[-1].tz_convert("UTC") + pd.Timedelta(minutes=1)
+                                      if close_times is not None else None),
                     "price": float(today.iloc[-1]),
                     "previous_close": previous,
                     "day_high": float(intraday["High"].max())
