@@ -1015,3 +1015,12 @@ CREATE TABLE IF NOT EXISTS toshi_demo_risk_runtime (
   available_usd DOUBLE,
   observed_at TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS toshi_demo_horizon_history (
+  binding VARCHAR NOT NULL,
+  revision BIGINT NOT NULL,
+  selected_at TIMESTAMP NOT NULL,
+  stock_horizon VARCHAR CHECK (stock_horizon IN ('short', 'medium', 'long')),
+  crypto_horizon VARCHAR CHECK (crypto_horizon IN ('short', 'medium', 'long')),
+  PRIMARY KEY (binding, revision)
+);

@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 import streamlit as st
 from duckdb import TransactionException
 
+from stocks_tracker.app.components.demo_horizon_panel import render_demo_horizon
 from stocks_tracker.app.components.demo_risk_panel import render_demo_risk
 from stocks_tracker.app.components.design import page_header
 from stocks_tracker.app.runtime_reads import prepare_schema
@@ -125,8 +126,8 @@ if st.button("Parada de emergencia Demo", disabled=demo_state is None or demo_st
         st.warning("No se aplicó la parada Demo debido a otra escritura. Vuelve a pulsar el botón.")
     else:
         st.rerun()
-positions_tab, demo_orders_tab, demo_decisions_tab, risk_tab = st.tabs(
-    ["Posiciones abiertas", "Órdenes Demo", "Decisiones Demo", "Riesgo Demo"]
+positions_tab, demo_orders_tab, demo_decisions_tab, risk_tab, horizon_tab = st.tabs(
+    ["Posiciones abiertas", "Órdenes Demo", "Decisiones Demo", "Riesgo Demo", "Horizonte Demo"]
 )
 with positions_tab:
     if st.button("Consultar cartera de eToro Demo"):
@@ -168,3 +169,6 @@ with demo_orders_tab:
 
 with risk_tab:
     render_demo_risk()
+
+with horizon_tab:
+    render_demo_horizon()

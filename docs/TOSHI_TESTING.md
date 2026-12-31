@@ -145,3 +145,17 @@ entre instrumentos autorizados. Para ampliar el universo hay que
 incorporar los productos verificados a la política y al Gateway,
 conservando los instrumentos de las posiciones abiertas. El motor sigue
 evaluando costes y riesgo por entrada.
+
+### Horizonte Demo
+
+La pestaña muestra recomendaciones separadas para acciones y cripto
+a partir del último cierre completo y la alineación de MM20, MM50
+y MM200. Para acciones usa la amplitud del ranking diario estadounidense.
+Para cripto requiere datos de BTC y ETH. Con cobertura insuficiente
+se muestra la falta de datos. Con cobertura suficiente y sin tendencia
+alcista predominante se propone esperar.
+
+Las elecciones se guardan por cuenta Demo, con fecha y revisión.
+Esas revisiones registran preferencias para diseñar los ensayos.
+Las variantes de entrada y salida de cada horizonte requieren validar
+rentabilidad neta y drawdown antes de enlazarlas con el despacho.

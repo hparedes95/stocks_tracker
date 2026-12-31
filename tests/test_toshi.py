@@ -592,7 +592,7 @@ def test_dashboard_shows_demo_decisions_and_distinguishes_confirmed_orders(wareh
     page = AppTest.from_file(str(project_root() / "src/stocks_tracker/app/pages/16_toshi.py")).run()
     assert not page.exception
     assert not any("simulaci" in item.label.lower() for item in page.button)
-    assert [tab.label for tab in page.tabs] == ["Posiciones abiertas", "Órdenes Demo", "Decisiones Demo", "Riesgo Demo"]
+    assert [tab.label for tab in page.tabs] == ["Posiciones abiertas", "Órdenes Demo", "Decisiones Demo", "Riesgo Demo", "Horizonte Demo"]
     assert page.tabs[0].dataframe[0].value["Activo"].tolist() == [BTC]
     assert any("Última lectura de eToro · 2026-12-04 12:00:00 UTC" in caption.value
                for caption in page.caption)
@@ -1428,3 +1428,35 @@ def test_stock_rotation_ranks_outside_fixed_list_and_checks_protections(warehous
     assert [row["ticker"] for row in report["watchlist"]] == ["NEW"]
     assert [row["ticker"] for row in report["candidates"]] == ["WAIT", "NEW"]
     assert report["excluded_symbols"] == {"FIXED": "protection_outside_range"}
+
+
+def test_dashboard_horizon_recommends_and_saves_independent_preferences(warehouse, monkeypatch):
+    from stocks_tracker.toshi import demo_horizon
+
+    monkeypatch.setattr("stocks_tracker.app.components.demo_horizon_panel.utcnow", lambda: NOW)
+    stock_day = NOW.date() - timedelta(days=1)
+    stocks = [f"STOCK{i}" for i in range(8)]
+    monkeypatch.setattr(demo_horizon, "ranked_equities",
+                        lambda *_args, **_kwargs: dict.fromkeys(stocks, (1, stock_day)))
+    with db.connect() as conn:
+        conn.execute("INSERT INTO bot_state (mode, state, rearm_note) VALUES (?, 'RUNNING', 'demo-fixture')",
+                     [demo_dispatch.MODE])
+        conn.executemany("""
+            INSERT INTO indicators_daily (ticker, date, close, sma20, sma50, sma200)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, [(ticker, stock_day, 120, 110, 100, 90) for ticker in stocks]
+            + [(BTC, stock_day, 110, 100, 90, 95)])
+    page = AppTest.from_file(str(project_root() / "src/stocks_tracker/app/pages/16_toshi.py")).run()
+    assert not page.exception
+    tab = next(tab for tab in page.tabs if tab.label == "Horizonte Demo")
+    assert [metric.value for metric in tab.metric] == ["Largo plazo · meses", "Datos insuficientes"]
+    tab.selectbox[0].select("medium")
+    tab.selectbox[1].select("short")
+    next(button for button in page.button if button.label == "Guardar preferencia").click().run()
+    assert not page.exception
+    with db.connect(read_only=True) as conn:
+        binding, rows = demo_horizon.selection_history(conn)
+        assert binding == "demo-fixture"
+        assert rows[0][0] == 1
+        assert rows[0][2:] == ("medium", "short")
+        assert conn.execute("SELECT COUNT(*) FROM orders").fetchone() == (0,)
