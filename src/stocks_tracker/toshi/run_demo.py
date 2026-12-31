@@ -2,9 +2,11 @@
 
 import argparse
 import json
+import os
 import sys
 from collections import Counter
 from contextlib import contextmanager
+from pathlib import Path
 
 from ..core import db
 from ..core.observability import emit
@@ -17,7 +19,8 @@ from .demo_cycle import (
     set_state,
 )
 from .demo_dispatch import MODE
-from .demo_equities import ranked_equities
+from .demo_equities import ranked_equities, scan_stock_rotation, short_term_stock_ranking
+from .demo_market import EtoroDemoMarket
 
 
 class CycleBusy(RuntimeError):
@@ -57,6 +60,8 @@ def main() -> int:
                        help="lista las acciones y ETF activos con precios para investigar")
     group.add_argument("--check-ranked-equities", action="store_true",
                        help="verifica elegibilidad Demo del ranking sin enviar órdenes")
+    group.add_argument("--scan-stock-rotation", action="store_true",
+                       help="propone acciones por impulso de cinco sesiones sin enviar órdenes")
     group.add_argument("--print-gateway-cap", action="store_true", help="muestra los límites del Gateway según la política")
     group.add_argument("--enable", action="store_true", help="habilita eToro Demo")
     group.add_argument("--halt", action="store_true", help="para el despacho y conserva la conciliación")
@@ -66,6 +71,21 @@ def main() -> int:
         set_state("HALTED" if args.halt else "DISABLED")
         return 0
     try:
+        if args.scan_stock_rotation:
+            now = utcnow()
+            with db.connect(read_only=True) as conn:
+                universe = ranked_equities(conn, now, stocks_only=True)
+                ranking = short_term_stock_ranking(conn, now, ranking=universe)
+            identity = json.loads(Path(os.environ["TOSHI_DEMO_POLICY"]).read_text(encoding="utf-8"))
+            broker = EtoroDemoMarket(
+                os.environ["TOSHI_ETORO_APP_KEY"], os.environ["TOSHI_ETORO_USER_KEY"],
+                account_id=identity["account_id"], customer_id=identity["customer_id"],
+            )
+            result = scan_stock_rotation(ranking, broker, universe=universe)
+            if result is None:
+                return _report_check("eToro no confirmó la elegibilidad de un lote de acciones", "")
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
         if args.check_ranked_equities:
             with db.connect(read_only=True) as conn:
                 ranking = ranked_equities(conn, utcnow())
@@ -131,13 +151,13 @@ def main() -> int:
         return db.EXIT_OCUPADO
     except ConfigurationError as exc:
         if not (args.check or args.check_gateway or args.print_gateway_cap
-                or args.list_equity_universe or args.check_ranked_equities):
+                or args.list_equity_universe or args.check_ranked_equities or args.scan_stock_rotation):
             emit("toshi.demo_configuration_unavailable")
         print(f"Toshi Demo: {exc}.", file=sys.stderr)
         return 1
-    except (KeyError, OSError, ValueError):
+    except (KeyError, OSError, TypeError, ValueError):
         if not (args.check or args.check_gateway or args.print_gateway_cap
-                or args.list_equity_universe or args.check_ranked_equities):
+                or args.list_equity_universe or args.check_ranked_equities or args.scan_stock_rotation):
             emit("toshi.demo_configuration_unavailable")
         print("Toshi Demo: revisa la política y las variables Demo del servicio.", file=sys.stderr)
         return 1

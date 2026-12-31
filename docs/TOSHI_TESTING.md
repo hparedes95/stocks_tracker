@@ -129,3 +129,19 @@ para cubrir el bid/ask, la comisión y el deslizamiento en ambos lados.
 El impulso sirve como umbral del ensayo. El informe cuenta las señales
 por ciclo que quedan por debajo de ese coste. Evalúa las curvas de
 patrimonio y la cantidad de cierres en un periodo posterior al analizado.
+
+### Rotación de acciones por impulso corto
+
+`python -m stocks_tracker.toshi.run_demo --scan-stock-rotation` consulta
+la elegibilidad de las acciones estadounidenses en USD del ranking
+vigente. El informe separa los productos aptos para el universo Demo y
+los ocho candidatos con mayor subida de cinco sesiones completas,
+condicionados a cierre > MM50 > MM200. Una acción hoy sin señal puede
+seguir formando parte del universo apto. Se comprueban apertura y cierre
+al contado x1, mínimos y rangos para stop del 3 % y objetivo del 5 %.
+
+`stock_rank_by_momentum: true` en la política Demo habilita ese orden
+entre instrumentos autorizados. Para ampliar el universo hay que
+incorporar los productos verificados a la política y al Gateway,
+conservando los instrumentos de las posiciones abiertas. El motor sigue
+evaluando costes y riesgo por entrada.

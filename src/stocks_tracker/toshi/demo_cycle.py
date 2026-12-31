@@ -45,7 +45,13 @@ from .demo_dispatch import (
     enqueue,
     persist_acknowledgement,
 )
-from .demo_equities import MARKET, WATCH_COUNT, daily_stock_signal, ranked_equities
+from .demo_equities import (
+    MARKET,
+    WATCH_COUNT,
+    daily_stock_signal,
+    ranked_equities,
+    short_term_stock_ranking,
+)
 from .demo_market import EtoroDemoMarket, Portfolio, Quote
 from .engine import MAX_BAR_AGE, STOP_LOSS, TAKE_PROFIT, TICKERS, decide, fresh_bars
 from .momentum_observation import evidence as momentum_evidence
@@ -93,6 +99,7 @@ class Policy(BaseModel):
     customer_id: PositiveID
     instruments: dict[str, Annotated[int, Field(gt=0, le=2**31 - 1, strict=True)]]
     trade_options: dict[str, list[TradeOption]] = Field(default_factory=dict)
+    stock_rank_by_momentum: bool = False
     order_usd: PositiveNumber | None = None
     min_order_usd: PositiveNumber | None = None
     cost_reserve_usd: PositiveNumber
@@ -356,8 +363,12 @@ class DemoCycle:
         watched = list(TICKERS)
         equities = self.policy.instruments.keys() - set(TICKERS)
         if equities and session_status(MARKET, utcnow())[0]:
+            ranking_time = utcnow()
             with db.connect(read_only=True) as conn:
-                ranking = ranked_equities(conn, utcnow(), stocks_only=True)
+                ranking = (
+                    short_term_stock_ranking(conn, ranking_time) if self.policy.stock_rank_by_momentum
+                    else ranked_equities(conn, ranking_time, stocks_only=True)
+                )
             held = {position.ticker for position in owned} & equities
             ranks = {ticker: score for ticker, score in ranking.items() if ticker in equities}
             watched.extend(dict.fromkeys([*sorted(held), *list(ranks)[:WATCH_COUNT]]))
@@ -655,7 +666,11 @@ class DemoCycle:
                     evidence["risk_revision"] = risk_revision
                 if ticker in ranks:
                     score, ranked_on = ranks[ticker]
-                    evidence.update(ranking_score=score, ranking_date=ranked_on.isoformat())
+                    evidence["ranking_date"] = ranked_on.isoformat()
+                    if self.policy.stock_rank_by_momentum:
+                        evidence["momentum_5_sessions_pct"] = score * 100
+                    else:
+                        evidence["ranking_score"] = score
                 if ticker in daily_upside:
                     evidence["daily_upside_pct"] = daily_upside[ticker]
                 if ticker == selected and isinstance(candidates[ticker][1], OpenOrder):

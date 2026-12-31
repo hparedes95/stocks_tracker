@@ -1388,3 +1388,43 @@ def test_demo_recovers_receipt_after_database_lock_without_resending(warehouse, 
     with db.connect(read_only=True) as conn:
         assert conn.execute("SELECT status, broker_order_id FROM orders").fetchone() == ("filled", "42")
         assert conn.execute("SELECT count(*) FROM fills").fetchone() == (1,)
+
+
+def test_stock_rotation_ranks_outside_fixed_list_and_checks_protections(warehouse):
+    now = datetime(2026, 12, 7, 15)
+    with db.connect() as conn:
+        weights = preset_hash(str(demo_equities.get_settings().compute.get("weights_preset", "balanced")))
+        conn.execute("INSERT INTO scoring_runs (date, weights_hash) VALUES ('2026-12-04', ?)", [weights])
+        for ticker, asset_class, score, price in (
+            ("FIXED", "equity", 5, 102),
+            ("NEW", "equity", 1, 108),
+            ("WAIT", "equity", 2, 99),
+            ("FUND", "etf", 10, 112),
+        ):
+            conn.execute("INSERT INTO instruments (ticker, asset_class, currency, exchange) "
+                         "VALUES (?, ?, 'USD', 'NYSE')", [ticker, asset_class])
+            conn.execute("INSERT INTO prices_daily (ticker, date, adj_close, volume) "
+                         "VALUES (?, '2026-11-27', 100, 1000), (?, '2026-12-04', ?, 1000)",
+                         [ticker, ticker, price])
+            conn.execute("INSERT INTO indicators_daily (ticker, date, close, sma50, sma200) "
+                         "VALUES (?, '2026-12-04', ?, 95, 90)", [ticker, price])
+            conn.execute("INSERT INTO factor_scores (ticker, date, weights_hash, composite) "
+                         "VALUES (?, '2026-12-04', ?, ?)", [ticker, weights, score])
+        ranking = demo_equities.short_term_stock_ranking(conn, now)
+        universe = demo_equities.ranked_equities(conn, now, stocks_only=True)
+    assert list(ranking) == ["NEW", "FIXED"]
+
+    def eligibility(symbols, *, exclusions):
+        assert symbols == ["FIXED", "WAIT", "NEW"]
+        return {ticker: demo_market.CashEligibility(
+            instrument_id=index, minimum_margin_usd=10, minimum_exposure_usd=10,
+            min_stop_loss_pct=10 if ticker == "FIXED" else 0, max_stop_loss_pct=100,
+            min_take_profit_pct=0, max_take_profit_pct=100,
+        ) for index, ticker in enumerate(symbols, 1)}
+
+    broker = SimpleNamespace(eligible_cash_instruments=eligibility)
+    report = demo_equities.scan_stock_rotation(ranking, broker, universe=universe)
+    assert report["checked"] == 3
+    assert [row["ticker"] for row in report["watchlist"]] == ["NEW"]
+    assert [row["ticker"] for row in report["candidates"]] == ["WAIT", "NEW"]
+    assert report["excluded_symbols"] == {"FIXED": "protection_outside_range"}
